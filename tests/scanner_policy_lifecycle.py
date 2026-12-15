@@ -92,19 +92,22 @@ def continuous_stop():
 
 def continuous_time_limit():
     hardware, scanner = create(
-        32, continuous=True, continuous_duration_ms=100)
+        32, capacity=1, continuous=True, continuous_duration_ms=100)
     try:
         scanner.start()
+        # Hold the consumer past expiry: acquisition must stop even with a full queue.
+        assert not scanner.wait(300)
+        assert hardware.stop_calls == 1 and scanner.status().queued_observations == 1
         groups = drain(scanner)
         status = scanner.status()
         assert groups and status.state == cpp.State.Idle
         assert status.reason == cpp.Completion.TimeLimit and not status.error
-        assert status.completed_groups == len(groups)
-        assert hardware.stop_calls == 1
+        assert status.completed_groups == len(groups) == status.received_events // 64 > 1
+        assert [g.observation.boundary for g in groups] == list(range(1, len(groups) + 1))
     finally:
         scanner.stop()
         scanner.wait()
-    print('PASS: continuous policy reaches its time limit cleanly')
+    print('PASS: timed acquisition stops before the consumer drains every complete frame')
 
 
 def injected_failure(kind):

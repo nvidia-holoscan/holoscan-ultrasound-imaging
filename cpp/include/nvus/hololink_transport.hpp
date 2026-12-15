@@ -25,6 +25,8 @@ struct HololinkTransportConfig {
   // SDK compilation is not on-rig qualification. Caller must deliberately
   // opt into commissioning and establish a fresh verified update epoch.
   bool commissioning = false;
+  uint32_t rf_pool_slots = 0;
+  uint32_t rf_copy_batch = 1;
 };
 // Creates owners only; no enumeration/register access/TX until Run starts.
 std::shared_ptr<Hardware> make_hololink_hardware(HololinkTransportConfig,

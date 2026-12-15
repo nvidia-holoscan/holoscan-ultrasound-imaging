@@ -15,8 +15,7 @@ RoCE receive/transmit); it is not part of this repository.
 3. After an interrupted or failed launch, list the python processes on the rig
    and stop only confirmed leftover processes from this task by PID. Do not
    terminate unrelated users' jobs. Check restoration before another run.
-4. On the shared rig, run only from this repository's checkout, never from a
-   teammate's directory.
+4. Run hardware commands only from the current repository checkout.
 
 ## Current documentation
 
@@ -24,6 +23,7 @@ RoCE receive/transmit); it is not part of this repository.
 - [docs/cli.md](docs/cli.md): CLI options and hardware debugging.
 - [docs/setup.md](docs/setup.md): host setup, assembly, FPGA programming and first imaging.
 - [docs/hardware.md](docs/hardware.md): parts and electrical limits.
+- [docs/pipeline.md](docs/pipeline.md): PW4cm processing/action flow and source map.
 
 ## Setup and CLI
 
@@ -40,20 +40,27 @@ commands and no duplicated setup logic. Run from the checkout mounted in contain
 ./nvus run pw4cm --dry-run
 ```
 
-Setup never transmits. Doctor checks software only. HSB patches are applied
+Setup never transmits. Doctor checks software dependencies, board link MTU and
+display presence without opening devices. HSB patches are applied
 during image build; keep `.runtime/hsb` clean. After source or patch changes,
 stop container jobs and use `./setup --rebuild`; add `--mimicknet` when needed.
 Rebuild replaces container-local state; preserve captures in the project mount.
 Documentation-only edits need no rebuild. Validate fresh setup in isolation
 before claiming new-machine installation works.
 
+`./nvus run pw4cm` refuses a transmitting run without a terminal on stdin; wrappers
+that drive it must give it a pty.
+
 Use `./nvus capture test-pattern dc|ramp --count 4` for receive-only checks on an
 idle, exclusively available board. Capture produces metadata and a PNG under
 `captures/`. Cleanup failure remains a failure even if all frames arrived.
 Use `./nvus hw read/write` for supported register access; writes require `--expect`.
+After power-up, the first `capture` or `hw` command initializes the AFEs and
+transmitters as imaging does (`hardware.ensure_initialized`); keep that shared.
 
-PW4cm uses one native C++ `PolicyExecutor`; Python handles initialization,
-restoration, reconstruction and display. The scripts in `examples/` are the
+PW4cm uses one C++ `PolicyExecutor` scheduled by HSDK 5; Python handles
+initialization, restoration, captured CUDA reconstruction and display.
+Setup builds against the HSDK 5.0 in the image (`NVUS_HOLOSCAN_PREFIX` optionally overrides it); there is no alternate execution backend. The scripts in `examples/` are the
 underlying implementation, not the primary user workflow. Other policies/modes
 and hardware fault behavior require separate commissioning.
 

@@ -33,5 +33,3 @@ This list describes an initial implementation, not an endorsement of product qua
 | Display and controls | 1 set | Monitor, video cable, keyboard and mouse | | |
 
 For any questions, [please open an issue](https://github.com/nvidia-holoscan/holoscan-ultrasound-imaging/issues).
-
-### FAQ:

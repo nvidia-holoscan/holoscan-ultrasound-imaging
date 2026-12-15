@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "nvus/runtime.hpp"
+#include "nvus/perf.hpp"
 #include "nvus/timing.hpp"
 #include "nvus/thread_affinity.hpp"
+#include "nvus/dispatch.hpp"
 #include <algorithm>
 #include <limits>
 #include <set>
@@ -64,8 +66,12 @@ void Run::validate(const PreparedSequence &s) {
   if (s.id.empty() || s.config_id.empty() || s.events.empty())
     throw std::invalid_argument("sequence IDs and events are required");
   std::set<uint64_t> ids;
+  // Strict ordering proves uniqueness without allocation. Unordered IDs are
+  // still legal: fall back to the original checks and error precedence.
+  const bool ordered = std::adjacent_find(s.events.begin(), s.events.end(),
+      [](const Event &a, const Event &b) { return a.event_id >= b.event_id; }) == s.events.end();
   for (const auto &e : s.events) {
-    if (!ids.insert(e.event_id).second)
+    if (!ordered && !ids.insert(e.event_id).second)
       throw std::invalid_argument("duplicate event ID");
     if (e.rx_side > 1 || !e.samples || e.samples > 65536 || e.samples % 2 ||
         e.packet.empty() || !e.interval_ns || e.interval_ns > INT64_MAX)
@@ -74,9 +80,10 @@ void Run::validate(const PreparedSequence &s) {
   }
 }
 Run::Run(std::shared_ptr<Hardware> h, PreparedSequence s, RunOptions o,
-         NativePolicy policy)
+         NativePolicy policy, SharedNativePolicy shared_policy, PlannedNativePolicy planned_policy)
     : hardware_(std::move(h)), sequence_(std::move(s)), options_(o),
-      native_policy_(std::move(policy)) {
+      native_policy_(std::move(policy)), shared_native_policy_(std::move(shared_policy)),
+      planned_native_policy_(std::move(planned_policy)) {
   validate(sequence_);
   if (!hardware_ || !o.queue_capacity)
     throw std::invalid_argument(
@@ -86,7 +93,10 @@ Run::Run(std::shared_ptr<Hardware> h, PreparedSequence s, RunOptions o,
         "adaptive acquisition requires an independent event or time limit");
   if (o.adaptive && !o.decision_timeout_ms)
     throw std::invalid_argument("adaptive decision timeout must be positive");
-  if (native_policy_ && !o.adaptive)
+  if (unsigned(bool(native_policy_)) + unsigned(bool(shared_native_policy_)) +
+          unsigned(bool(planned_native_policy_)) > 1)
+    throw std::invalid_argument("Choose one native policy handoff");
+  if (has_native_policy() && !o.adaptive)
     throw std::invalid_argument("native rollout policy requires adaptive acquisition");
   status_.run_id = ++run_ids;
 }
@@ -156,12 +166,14 @@ Status Run::status() const {
   return s;
 }
 std::optional<Observation> Run::next(int64_t timeout_ms) {
+  perf::Span span("queue.rollouts.pop_wait");
   std::unique_lock<std::mutex> lock(mutex_);
   auto ready = [&] { return !observations_.empty() || finished_; };
   if (timeout_ms < 0)
     cv_.wait(lock, ready);
   else if (!cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready))
     return {};
+  span.stop();
   if (observations_.empty())
     return {};
   auto observation = std::move(observations_.front());
@@ -172,7 +184,7 @@ std::optional<Observation> Run::next(int64_t timeout_ms) {
 void Run::submit(PreparedSequence s, uint64_t source, uint64_t boundary) {
   validate(s);
   std::lock_guard<std::mutex> lock(mutex_);
-  if (native_policy_)
+  if (has_native_policy())
     throw std::logic_error("native rollout policy does not accept external decisions");
   if (!options_.adaptive || status_.state != State::Waiting || stopped_ ||
       finished_)
@@ -181,7 +193,7 @@ void Run::submit(PreparedSequence s, uint64_t source, uint64_t boundary) {
     throw StaleDecision("adaptive decision deadline expired");
   if (source != source_observation_ || boundary != status_.boundary)
     throw StaleDecision("stale observation or target boundary");
-  if (s.config_id != sequence_.config_id)
+  if (s.config_id != current_sequence().config_id)
     throw std::invalid_argument("board configuration is locked for a run");
   if (pending_)
     throw std::logic_error("one sequence update is already pending");
@@ -207,15 +219,22 @@ void Run::execute() noexcept {
     pin_thread_from_environment("NVUS_ACQUIRE_CPU");
     if (!stopped_) {
       auto stage = timing.now();
-      hardware_->program(sequence_);
+      {
+        perf::Span span("acquire.initial_program");
+        hardware_->program(sequence_);
+      }
       timing.add(3, stage);
       stage = timing.now();
-      hardware_->verify(sequence_);
+      {
+        perf::Span span("acquire.initial_verify");
+        hardware_->verify(sequence_);
+      }
       timing.add(4, stage);
     }
     if (!stopped_)
       hardware_->start_receiver();
-    while (!stopped_) {
+    auto step = [&]() -> bool {
+      if (stopped_) return false;
       uint64_t groups, attempted;
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -224,20 +243,21 @@ void Run::execute() noexcept {
       }
       if (options_.repetitions && groups >= options_.repetitions) {
         reason = Completion::Repetitions;
-        break;
+        return false;
       }
       if (options_.max_events &&
           (attempted >= options_.max_events ||
-           sequence_.events.size() > options_.max_events - attempted)) {
+           current_sequence().events.size() > options_.max_events - attempted)) {
         reason = Completion::EventLimit;
-        break;
+        return false;
       }
       if (Clock::now() >= deadline) {
         reason = Completion::TimeLimit;
-        break;
+        return false;
       }
       auto queue_wait = timing.now();
       {
+        perf::Span span("queue.rollouts.push_wait");
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait_until(lock, deadline, [&] {
           return stopped_ || observations_.size() < options_.queue_capacity;
@@ -245,19 +265,38 @@ void Run::execute() noexcept {
       }
       timing.add(1, queue_wait);
       if (stopped_)
-        break;
+        return false;
       if (Clock::now() >= deadline) {
         reason = Completion::TimeLimit;
-        break;
+        return false;
+      }
+      std::shared_ptr<const PreparedSequence> next_plan;
+      const auto current_events = current_sequence().events.size();
+      const bool another_rollout =
+          (!options_.repetitions || groups + 1 < options_.repetitions) &&
+          (!options_.max_events || current_events < options_.max_events - attempted);
+      if (planned_native_policy_ && another_rollout) {
+        perf::Span plan("policy.plan_ahead");
+        next_plan = planned_native_policy_();
+        if (!next_plan) throw std::invalid_argument("Planned policy returned no sequence owner");
+        validate(*next_plan);
+        if (next_plan->config_id != current_sequence().config_id)
+          throw std::invalid_argument("board configuration is locked for a run");
+        // A finite event budget must cover the entire next rollout before any
+        // of it can be submitted early. Otherwise the usual next-step limit
+        // check will stop the run with no next-frame transmission.
+        if (!options_.max_events ||
+            next_plan->events.size() <= options_.max_events - attempted - current_events)
+          hardware_->stage_next_transmit_sequence(next_plan);
       }
       observation = {};
       observation.run_id = status_.run_id;
       observation.observation_id = ++observation_ids;
       observation.boundary = groups + 1;
-      observation.sequence_id = sequence_.id;
-      observation.config_id = sequence_.config_id;
+      observation.sequence_id = current_sequence().id;
+      observation.config_id = current_sequence().config_id;
       group_started = true;
-      for (const auto &event : sequence_.events) {
+      for (const auto &event : current_sequence().events) {
         if (stopped_ || Clock::now() >= deadline)
           throw std::runtime_error("acquisition cancelled or expired");
         auto event_start = Clock::now();
@@ -265,7 +304,9 @@ void Run::execute() noexcept {
           std::lock_guard<std::mutex> lock(mutex_);
           ++status_.attempted_events;
         }
+        perf::Span acquire("acquire.shot", event.event_id);
         auto buffer = hardware_->acquire(event, stopped_, deadline);
+        acquire.stop();
         if (!buffer.owner || (buffer.size && !buffer.data))
           throw std::runtime_error("hardware returned unowned receive buffer");
         if (buffer.kind == MemoryKind::Cuda &&
@@ -293,8 +334,10 @@ void Run::execute() noexcept {
                 : event_start + std::chrono::nanoseconds(event.interval_ns);
         auto pacing_started = timing.now();
         if (options_.host_pacing && event.interval_ns &&
-            Clock::now() < next_start)
+            Clock::now() < next_start) {
+          perf::Span span("acquire.host_pacing", event.event_id);
           pause_until(std::min(next_start, deadline));
+        }
         timing.add(0, pacing_started);
       }
       observation.complete = true;
@@ -309,17 +352,39 @@ void Run::execute() noexcept {
       const bool more =
           (!options_.repetitions || groups + 1 < options_.repetitions) &&
           (!options_.max_events || completed_events < options_.max_events);
-      if (native_policy_ && more) {
+      if (has_native_policy() && more) {
+        auto install = [&](const PreparedSequence &update) {
+          validate(update);
+          if (update.config_id != current_sequence().config_id)
+            throw std::invalid_argument("board configuration is locked for a run");
+          auto stage = timing.now();
+          {
+            perf::Span span("acquire.sequence_update", observation.observation_id);
+            hardware_->set_transmit_sequence(update);
+          }
+          timing.add(5, stage);
+        };
         auto stage = timing.now();
-        auto update = native_policy_(observation);
-        timing.add(2, stage);
-        validate(update);
-        if (update.config_id != sequence_.config_id)
-          throw std::invalid_argument("board configuration is locked for a run");
-        stage = timing.now();
-        hardware_->set_transmit_sequence(update);
-        timing.add(5, stage);
-        sequence_ = std::move(update);
+        if (planned_native_policy_) {
+          if (!next_plan) throw std::logic_error("Planned next sequence missing at handoff");
+          install(*next_plan);
+          if (!shared_sequence_) sequence_ = {};
+          shared_sequence_ = std::move(next_plan);
+        } else if (shared_native_policy_) {
+          auto update = shared_native_policy_(observation);
+          timing.add(2, stage);
+          if (!update) throw std::invalid_argument("Native policy returned no sequence owner");
+          install(*update);
+          // Acquire reads this owner until the next successfully installed
+          // update. The initial value copy is no longer needed after handoff.
+          if (!shared_sequence_) sequence_ = {};
+          shared_sequence_ = std::move(update);
+        } else {
+          auto update = native_policy_(observation);
+          timing.add(2, stage);
+          install(update);
+          sequence_ = std::move(update);
+        }
       }
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -330,21 +395,21 @@ void Run::execute() noexcept {
                                  ? deadline
                                  : decision_deadline;
         status_.state =
-            options_.adaptive && more && !native_policy_ ? State::Waiting : State::Running;
+            options_.adaptive && more && !has_native_policy() ? State::Waiting : State::Running;
         observations_.push_back(std::move(observation));
         cv_.notify_all();
       }
-      if (native_policy_)
-        continue;
+      if (has_native_policy())
+        return true;
       if (!options_.adaptive ||
           (options_.repetitions && groups + 1 >= options_.repetitions))
-        continue;
+        return true;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (options_.max_events &&
             status_.attempted_events >= options_.max_events) {
           reason = Completion::EventLimit;
-          break;
+          return false;
         }
       }
       std::optional<PreparedSequence> update;
@@ -362,10 +427,10 @@ void Run::execute() noexcept {
       }
       timing.add(2, policy_wait);
       if (stopped_ || reason == Completion::PolicyTimeout)
-        break;
+        return false;
       if (Clock::now() >= deadline) {
         reason = Completion::TimeLimit;
-        break;
+        return false;
       }
       if (update) {
         auto stage = timing.now();
@@ -374,9 +439,14 @@ void Run::execute() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         sequence_ = std::move(*update);
       }
-    }
+      return true;
+    };
+    dispatch_rollouts(step, stopped_, deadline);
     if (stopped_)
       reason = Completion::Stopped;
+  } catch (const DispatchError &error) {
+    failure = error.what();
+    reason = Completion::Error;
   } catch (...) {
     failure = current_error();
     const bool expired = !stopped_ && Clock::now() >= deadline;

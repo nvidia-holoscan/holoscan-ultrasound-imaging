@@ -44,16 +44,16 @@ installed from their upstream distributions or supplied by the SDK/container
 environment. Their upstream licenses apply to the copies that are installed.
 
 - Holoscan Sensor Bridge / hololink
-  - Version: 2.7.0, commit 1df133d4c78a6921249be4b147d65554aa8efa68.
+  - Version: 3.0.0, commit 305f21d362433a437ebf8b4c5423d001e4c99921.
   - License: Apache-2.0.
   - Upstream:
-    https://github.com/nvidia-holoscan/holoscan-sensor-bridge/tree/1df133d4c78a6921249be4b147d65554aa8efa68
+    https://github.com/nvidia-holoscan/holoscan-sensor-bridge/tree/305f21d362433a437ebf8b4c5423d001e4c99921
   - Role: runtime hardware enumeration, control, and RoCE transport; build
     input fetched by setup.
 - NVIDIA Holoscan SDK
-  - Version: 4.4.0.
+  - Version: 5.0.0.
   - License: Apache-2.0.
-  - Upstream: https://github.com/nvidia-holoscan/holoscan-sdk/tree/v4.4.0
+  - Upstream: https://github.com/nvidia-holoscan/holoscan-sdk/tree/v5.0.0
   - Role: runtime and build dependency supplied by the HSB SDK image.
 - NVIDIA CUDA Toolkit
   - Version: CUDA 13 family supplied by the SDK image.
@@ -72,7 +72,7 @@ environment. Their upstream licenses apply to the copies that are installed.
   - Upstream: https://github.com/numpy/numpy
   - Role: core runtime numerical arrays.
 - Matplotlib
-  - Version: >=3.8, resolved at installation time.
+  - Version: >=3.8; PGX environment pin 3.11.2.
   - License: Matplotlib License (PSF-based).
   - Upstream: https://github.com/matplotlib/matplotlib
   - Role: runtime plotting and visualization.
@@ -112,8 +112,19 @@ environment. Their upstream licenses apply to the copies that are installed.
   - License: NVIDIA TensorRT Software License Agreement.
   - Terms: https://docs.nvidia.com/deeplearning/tensorrt/sla/index.html
   - Role: optional MimickNet inference runtime.
+- OpenSSL
+  - Version: supplied by the container base OS (`libssl-dev` / `OpenSSL::Crypto`).
+  - License: Apache-2.0.
+  - Upstream: https://github.com/openssl/openssl
+  - Role: SHA-256 digest computation in the native RF recorder.
 
 SEPARATELY OBTAINED BUILD DEPENDENCIES
+
+- NVIDIA CCCL (CUDA Core Compute Libraries)
+  - Version: 3.3.3.
+  - License: Apache-2.0 WITH LLVM-exception.
+  - Upstream: https://github.com/NVIDIA/cccl/tree/v3.3.3
+  - Role: header-only CUDA C++ utilities fetched at native build time.
 
 - scikit-build-core
   - Version: 1.0.3.

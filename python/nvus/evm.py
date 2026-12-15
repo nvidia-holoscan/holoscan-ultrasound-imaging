@@ -148,6 +148,12 @@ class Evm:
         self._normal_pattern()
         return True
 
+    def initialize_devices(self):
+        """Power-up state every hardware command needs; loads no waveform, enables no sync."""
+        self._reset_afes()
+        self.tx.init()
+        self._init_afes()
+
     # --- bring-up steps, order preserved verbatim ---
 
     def _reset_afes(self):
@@ -372,7 +378,7 @@ def enumeration_strategy():
     import hololink as hololink_module
 
     strategy = hololink_module.BasicEnumerationStrategy(
-        total_sensors=2, total_dataplanes=2, sifs_per_sensor=1)
-    hololink_module.Enumerator.set_uuid_strategy(NVUS_FPGA_UUID, strategy)
+        hololink_module.Metadata(), total_sensors=2, total_dataplanes=2, sifs_per_sensor=1)
+    hololink_module.set_uuid_strategy(NVUS_FPGA_UUID, strategy)
     logging.info("Installed NVUS enum strategy for UUID %s", NVUS_FPGA_UUID)
     return strategy

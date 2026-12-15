@@ -58,14 +58,19 @@ def read_native_observation(path):
 
     path = Path(path)
     data = json.loads((path / 'observation.json').read_text())
-    if data.get('schema') != 1:
+    if data.get('schema') not in (1, 2):
         raise ValueError('unknown observation schema')
     if (data.get('timestamp_origin') != 'host_monotonic_before_acquire'
             or data.get('identity_source') != 'host_inferred'):
         raise ValueError('unsupported observation provenance')
-    manifest = data['prepared']
+    packed = data['schema'] == 2
+    manifest = (json.loads((path.parent / 'prepared.json').read_text())
+                if packed else data['prepared'])
+    config = cpp.PlaneWaveConfig()
+    if ':samples=' in manifest['id']:
+        config.capture_samples = manifest['events'][0]['samples']
     prepared = prepared_view(
-        cpp.compile_plane_waves([-7.75 + .5 * index for index in range(32)]),
+        cpp.compile_plane_waves([-7.75 + .5 * index for index in range(32)], config),
         BoardConfig(**manifest['board']))
     if (prepared.id != manifest['id']
             or prepared.config_id != manifest['config_id']
@@ -73,14 +78,29 @@ def read_native_observation(path):
             != json.dumps(manifest, sort_keys=True)):
         raise ValueError('recorded native sequence does not match the current C++ compiler')
     records, rf = [], []
+    payloads = (path / 'rf.bin').read_bytes() if packed else None
+    if packed and len(data['sha256']) != len(data['records']):
+        raise ValueError('recorded RF checksum count mismatch')
+    offset = 0
     for index, record in enumerate(data['records']):
-        if record['file'] != f'event_{index:06d}.bin':
-            raise ValueError('invalid recorded event path')
-        payload = (path / record['file']).read_bytes()
-        if hashlib.sha256(payload).hexdigest() != record['sha256']:
+        if packed:
+            size = record['samples'] * 96
+            if record['offset'] != offset:
+                raise ValueError('recorded RF offset mismatch')
+            payload = payloads[offset:offset + size]
+            offset += size
+            checksum = data['sha256'][index]
+        else:
+            if record['file'] != f'event_{index:06d}.bin':
+                raise ValueError('invalid recorded event path')
+            payload = (path / record['file']).read_bytes()
+            checksum = record['sha256']
+        if hashlib.sha256(payload).hexdigest() != checksum:
             raise ValueError('recorded RF checksum mismatch')
         records.append(SimpleNamespace(**record))
         rf.append(payload)
+    if packed and offset != len(payloads):
+        raise ValueError('recorded RF length mismatch')
     native = SimpleNamespace(
         id=data['id'], run_id=data['run_id'], boundary=data['boundary'],
         complete=data['complete'], error=data['error'],

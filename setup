@@ -7,9 +7,17 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 hsb=$repo/.runtime/hsb
 version=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$repo/pyproject.toml")
 HSB_REPOSITORY=${HSB_REPOSITORY:-https://github.com/nvidia-holoscan/holoscan-sensor-bridge.git}
-revision=${HSB_REVISION:-1df133d4c78a6921249be4b147d65554aa8efa68}
+revision=${HSB_REVISION:-305f21d362433a437ebf8b4c5423d001e4c99921}
 sdk_image=nvus-hsb:$revision
+container=${NVUS_CONTAINER:-nvus}
+[[ $container =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid NVUS_CONTAINER." >&2; exit 2; }
+# Named installations have separate image tags as well as separate containers.
 image=nvus:$version
+if [[ $container != nvus ]]; then image=nvus:$version-$container; fi
+prefix=${NVUS_HOLOSCAN_PREFIX:-}
+# L4T hosts supply their own CUDA driver library.
+cuda_compat=keep
+if [[ -f /etc/nv_tegra_release ]]; then cuda_compat=remove; fi
 dry_run=false
 rebuild=false
 mimicknet=false
@@ -24,6 +32,15 @@ for option in "$@"; do
 done
 [[ $revision =~ ^[0-9a-f]{40}$ ]] || { echo "HSB_REVISION must be a full commit SHA." >&2; exit 2; }
 
+# Optional override. Unset: build against the HSDK 5.0 installed in the image.
+if [[ -n $prefix ]]; then
+    [[ -f $prefix/lib/cmake/holoscan/holoscan-config.cmake ]] || {
+        echo "NVUS_HOLOSCAN_PREFIX must be a stock HSDK 5.0 installation; see docs/setup.md." >&2
+        exit 2
+    }
+    prefix=$(realpath "$prefix")
+fi
+
 run() {
     if $dry_run; then printf '%q ' "$@"; printf '\n'; else "$@"; fi
 }
@@ -36,19 +53,19 @@ same_path_mount() {
             return 0
         fi
     done < <(docker inspect --format \
-        '{{range .Mounts}}{{if .RW}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}{{end}}' nvus)
+        '{{range .Mounts}}{{if .RW}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}{{end}}' "$container")
     return 1
 }
 
 docker info >/dev/null
 existing=false
-if docker container inspect nvus >/dev/null 2>&1; then existing=true; fi
+if docker container inspect "$container" >/dev/null 2>&1; then existing=true; fi
 
 check_rebuild() {
-    same_path_mount || { echo "Refusing to replace nvus: different repository mount." >&2; exit 1; }
-    if [[ $(docker inspect --format '{{.State.Running}}' nvus) == true &&
-          $(docker top nvus -eo pid,args | awk 'NR>1 {$1=""; sub(/^ /, ""); print}') != 'sleep infinity' ]]; then
-        echo "Stop all nvus jobs and container shells before rebuilding; nothing stopped." >&2
+    same_path_mount || { echo "Refusing to replace $container: different repository mount." >&2; exit 1; }
+    if [[ $(docker inspect --format '{{.State.Running}}' "$container") == true &&
+          $(docker top "$container" -eo pid,args | awk 'NR>1 {$1=""; sub(/^ /, ""); print}') != 'sleep infinity' ]]; then
+        echo "Stop all $container jobs and container shells before rebuilding; nothing stopped." >&2
         exit 1
     fi
 }
@@ -56,7 +73,7 @@ check_rebuild() {
 if $rebuild && $existing; then check_rebuild; fi
 if ! $rebuild && docker image inspect "$image" >/dev/null 2>&1; then
     [[ $(docker image inspect --format '{{index .Config.Labels "com.nvidia.nvus.hsb.revision"}}' "$image") == "$revision" ]] || {
-        echo "HSB revision changed; stop nvus jobs and run ./setup --rebuild." >&2
+        echo "HSB revision changed; stop $container jobs and run ./setup --rebuild." >&2
         exit 1
     }
 fi
@@ -74,30 +91,33 @@ if [[ $(git -C "$hsb" rev-parse HEAD 2>/dev/null || true) != "$revision" ]]; the
     run env GIT_LFS_SKIP_SMUDGE=1 git -C "$hsb" checkout --detach "$revision"
 fi
 if ! docker image inspect "$sdk_image" >/dev/null 2>&1; then
+    ibv_devices=$(ls /sys/class/infiniband 2>/dev/null | paste -sd' ' - || true)
     run mkdir -p "$repo/.runtime/empty-pva"
     run docker build --network=host --build-arg CONTAINER_TYPE=cuda13 \
-        --build-arg HSDK_VERSION=4.4.0 --build-arg "IBV_DEVICES=$(ls /sys/class/infiniband)" \
+        --build-arg HSDK_VERSION=5.0.0 --build-arg "IBV_DEVICES=$ibv_devices" \
         --build-context "pva-sdk=$repo/.runtime/empty-pva" \
         -f "$hsb/docker/Dockerfile" -t "$sdk_image" "$hsb"
 fi
 if $rebuild || ! docker image inspect "$image" >/dev/null 2>&1; then
     run docker build --build-context "hsb=$hsb" --build-arg "SDK_IMAGE=$sdk_image" \
-        --build-arg "HSB_REVISION=$revision" -f "$repo/docker/Dockerfile.pgx" -t "$image" "$repo"
+        --build-arg "HSB_REVISION=$revision" --build-arg "CUDAARCHS=${NVUS_CUDA_ARCHS:-121}" \
+        --build-arg "CUDA_COMPAT=$cuda_compat" \
+        -f "$repo/docker/Dockerfile.pgx" -t "$image" "$repo"
 fi
 if $rebuild && $existing; then
     check_rebuild
-    run docker stop nvus
-    run docker rm nvus
+    run docker stop "$container"
+    run docker rm "$container"
     existing=false
 fi
 if $existing; then
-    [[ $(docker inspect --format '{{.Image}}' nvus) == \
+    [[ $(docker inspect --format '{{.Image}}' "$container") == \
        "$(docker image inspect --format '{{.Id}}' "$image")" ]] && same_path_mount || {
-        echo "Existing nvus container has a different image or mount; leaving it untouched." >&2
+        echo "Existing $container container has a different image or mount; leaving it untouched." >&2
         exit 1
     }
-    if [[ $(docker inspect --format '{{.State.Running}}' nvus) != true ]]; then
-        run docker start nvus
+    if [[ $(docker inspect --format '{{.State.Running}}' "$container") != true ]]; then
+        run docker start "$container"
     fi
 else
     [[ -d /dev/infiniband ]] || { echo "Install the host NIC/RDMA drivers first." >&2; exit 1; }
@@ -105,35 +125,56 @@ else
         --ulimit memlock=-1:-1 --ulimit stack=33554432 --device /dev/infiniband
         --mount "type=bind,source=$repo,target=$repo" --workdir "$repo"
         -e NVIDIA_DRIVER_CAPABILITIES=graphics,video,compute,utility,display -e PIP_NO_CACHE_DIR=1)
+    git_common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+    if [[ $git_common != "$repo/"* ]]; then
+        options+=(--mount "type=bind,source=$git_common,target=$git_common,readonly"
+            -e GIT_OPTIONAL_LOCKS=0)
+    fi
     if [[ -d /tmp/.X11-unix ]]; then
         options+=(--mount type=bind,source=/tmp/.X11-unix,target=/tmp/.X11-unix,readonly)
+    fi
+    if [[ -n $prefix ]]; then
+        options+=(--mount "type=bind,source=$prefix,target=$prefix,readonly")
     fi
     authority=${XAUTHORITY:-$HOME/.Xauthority}
     if [[ -f $authority ]]; then
         options+=(--mount "type=bind,source=$authority,target=/home/nvidia/.Xauthority,readonly")
     fi
-    run docker run --detach --name nvus "${options[@]}" "$image" sleep infinity
+    run docker run --detach --name "$container" "${options[@]}" "$image" sleep infinity
 fi
 
-if ! $existing || ! docker exec nvus test -x /opt/nvus-env/bin/nvus 2>/dev/null; then
-    if ! $dry_run && docker exec nvus test -e /opt/nvus-env 2>/dev/null; then
+if ! $existing || ! docker exec "$container" test -x /opt/nvus-env/bin/nvus 2>/dev/null; then
+    if ! $dry_run && docker exec "$container" test -e /opt/nvus-env 2>/dev/null; then
         echo "Incomplete /opt/nvus-env; leaving it untouched." >&2
         exit 1
     fi
-    run docker exec --user root nvus install -d -o "$(id -u)" -g "$(id -g)" /opt/nvus-env
-    run docker exec -w "$repo" nvus bash -euc '
+    run docker exec --user root "$container" install -d -o "$(id -u)" -g "$(id -g)" /opt/nvus-env
+    if [[ -n $prefix ]]; then
+        holoscan_dir=$prefix/lib/cmake/holoscan
+    else
+        # The image's Debian HSDK package uses the multiarch layout under /usr.
+        holoscan_dir=/usr/lib/$(uname -m)-linux-gnu/cmake/holoscan
+    fi
+    build_options=(-Ccmake.define.NVUS_WITH_HOLOLINK=ON
+        "-Ccmake.define.holoscan_DIR=$holoscan_dir")
+    run docker exec -w "$repo" "$container" bash -euc '
         python3 -m venv --without-pip --system-site-packages /opt/nvus-env
-        python3 -m pip --python /opt/nvus-env install -r docker/requirements-pgx.txt
-        python3 -m pip --python /opt/nvus-env install . \
-            -Ccmake.define.NVUS_WITH_HOLOLINK=ON
-    '
+        python3 -m pip --python /opt/nvus-env install . "$@"
+    ' setup-install "${build_options[@]}"
 fi
-run docker exec nvus /opt/nvus-env/bin/python -c \
+run docker exec "$container" /opt/nvus-env/bin/python -c \
     'from nvus import _scanner; assert _scanner.sdk_available, "Expected an SDK-enabled installation"'
-run docker exec nvus /opt/nvus-env/bin/nvus doctor
+run docker exec "$container" /opt/nvus-env/bin/python -c \
+    'import pathlib, sys; from nvus import _scanner; assert pathlib.Path(_scanner.holoscan_library).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve()), "Installed HSDK differs from the expected HSDK location; rebuild"' "${prefix:-/usr}"
+run env NVUS_CONTAINER="$container" "$repo/nvus" doctor
 if $mimicknet; then
-    run docker exec nvus python3 -m pip --python /opt/nvus-env install h5py==3.14.0 onnx==1.19.0
-    run docker exec -w "$repo" nvus /opt/nvus-env/bin/python -m nvus.mimicknet_setup \
+    run docker exec "$container" python3 -m pip --python /opt/nvus-env install h5py==3.14.0 onnx==1.19.0
+    gpu=()
+    if [[ -n ${NVUS_CUDA_VISIBLE_DEVICES:-} ]]; then gpu=(-e "CUDA_VISIBLE_DEVICES=$NVUS_CUDA_VISIBLE_DEVICES"); fi
+    run docker exec -w "$repo" "${gpu[@]}" "$container" /opt/nvus-env/bin/python -m nvus.mimicknet_setup \
         "${MIMICKNET_ENGINE_PATH:-$repo/.runtime/mimicknet.engine}"
 fi
-if ! $dry_run; then echo "Ready: ./nvus doctor"; fi
+if ! $dry_run; then
+    if [[ $container == nvus ]]; then echo "Ready: ./nvus doctor"
+    else echo "Ready: NVUS_CONTAINER=$container ./nvus doctor"; fi
+fi

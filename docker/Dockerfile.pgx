@@ -4,7 +4,9 @@
 ARG SDK_IMAGE
 FROM ${SDK_IMAGE} AS sdk
 USER root
-ENV CUDAARCHS=121 HOLOLINK_USE_SCCACHE=OFF CMAKE_BUILD_PARALLEL_LEVEL=6
+# GB10 by default; other hosts pass their compute capabilities, e.g. "110;120".
+ARG CUDAARCHS=121
+ENV CUDAARCHS=${CUDAARCHS} HOLOLINK_USE_SCCACHE=OFF CMAKE_BUILD_PARALLEL_LEVEL=6
 RUN python3 -m pip install --no-cache-dir cmake-build-extension==0.6.1 wheel==0.45.1
 COPY --from=hsb . /opt/hsb
 COPY docker/patches /opt/hsb-patches
@@ -23,10 +25,16 @@ USER root
 ARG HSB_REVISION
 LABEL com.nvidia.nvus.hsb.revision=${HSB_REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libnvinfer-bin=10.16.1.11-1+cuda13.2
+        libnvinfer-bin=10.16.1.11-1+cuda13.2 \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=sdk /opt/hsb/python/dist/*.whl /opt/wheels/
 COPY docker/requirements-pgx.txt /opt/nvus/requirements.txt
 RUN python3 -m pip install --no-cache-dir /opt/wheels/*.whl \
     && python3 -m pip install --no-cache-dir -r /opt/nvus/requirements.txt
 COPY docker/patches /opt/nvus/hsb-patches
+# L4T hosts mount their own libcuda. The base image's newer compat copy
+# is otherwise loaded first and fails with cudaErrorSystemDriverMismatch.
+ARG CUDA_COMPAT=keep
+RUN if [ "$CUDA_COMPAT" = remove ]; then rm -rf /usr/local/cuda-*/compat; fi
 # ./setup installs nvus from the mounted checkout.

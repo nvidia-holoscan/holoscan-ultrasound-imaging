@@ -3,7 +3,7 @@
 NVIDIA is dedicated to the security and trust of our software products and services,
 including this source repository.
 
-**nvus 0.1.0** is an early reference architecture for streaming ultrasound channel
+**nvus 0.2.0** is an early reference architecture for streaming ultrasound channel
 data from a TI AFE5932EVM through an FPGA and RDMA over Converged Ethernet (RoCE)
 into GPU memory, then reconstructing a live B-mode image. It is an evaluation and
 learning codebase. It is not a production medical device and it is not clinically
@@ -20,7 +20,7 @@ If you believe you have found a security issue, report it privately.
 
 ### What to include
 
-- Product name (`nvus` / Holoscan Ultrasound Imaging), version (`0.1.0`), and commit
+- Product name (`nvus` / Holoscan Ultrasound Imaging), version (`0.2.0`), and commit
 - Vulnerability type
 - Step-by-step reproduction, including whether hardware, the `nvus` container, or
   `--dry-run` / simulation was involved
@@ -52,18 +52,18 @@ Trust boundaries:
 | Operator CLI | `nvus hw`, `nvus capture`, `nvus run pw4cm` | Local process only. `nvus hw` allowlists registers in `python/nvus/hardware.py`. Live runs require `commissioning=True` in `HololinkTransport`. |
 | HSB control plane | `hololink.Enumerator.find_channel`, default `--ip 192.168.0.2` | IPv4 syntax check. No authentication or TLS in nvus. |
 | RoCE data plane | Board-facing NIC (`--ibv-name`), GPU receive ring (`rx_pages`) | Native adapter in `cpp/src/hololink_transport.cpp`. Container is passed `/dev/infiniband`. |
-| FPGA image | UUID `ac192bb6-24be-c23f-d07e-2e130d9d2f0f` | `enumeration_strategy()` in `python/nvus/evm.py` selects the image. `firmware/manifest-ti-ultrasound-126d629c25eb.yaml` records an MD5 of the `.rpd`. |
+| FPGA image | UUID `ac192bb6-24be-c23f-d07e-2e130d9d2f0f` | `enumeration_strategy()` in `python/nvus/evm.py` selects the image. `firmware/manifest-ti-ultrasound-126d6dc1b0a6.yaml` records an MD5 of the `.rpd` for Hololink programming; `firmware/ti_ultrasound_126d6dc1b0a6.rpd.sha256` records its SHA-256 for the operator check in `docs/setup.md`. |
 | Saved sensor data | `nvus capture --output`, `nvus run --output` | New directory on the bind-mounted tree; SHA-256 of payloads. |
-| Model download | `python/nvus/mimicknet_setup.py` `urlopen` of pinned MimickNet weights | SHA-256 check before ONNX export. Optional; PW4cm does not require it. |
+| Model download | `python/nvus/mimicknet_setup.py` `urlopen` of pinned MimickNet weights | Certificate- and hostname-verified TLS 1.2+, a 1 MiB size cap, and a SHA-256 check before the weights are written to disk or exported to ONNX. Optional; PW4cm does not require it. |
 
-`./nvus doctor` checks installed Python modules only. It does not open the GPU,
-NIC, or board.
+`./nvus doctor` checks installed Python modules, the board-facing interface MTU,
+and display presence. It does not open the GPU, NIC, or board.
 
 ### Supported versions
 
 | Version | Status |
 | --- | --- |
-| 0.1.0 (current `main` reference) | Accepts security reports |
+| 0.2.0 (current `main` reference) | Accepts security reports |
 | Older checkouts | Unsupported; APIs and register maps can change during 0.x |
 
 ### Deployment assumptions
@@ -111,8 +111,8 @@ available when this document was written.
    `python/nvus/host.py`) and a receive ring (`rx_pages`, 2..1024). The container
    receives `/dev/infiniband` and unlimited locked memory. Unexpected RoCE traffic
    on that NIC is handled by the Hololink receiver, including the local patches in
-   `docker/patches/` (`10-roce-receive-failure`, `30-roce-receive-queue`,
-   `40-roce-tx-memory-ordering`). A fault on that path can corrupt or stall GPU
+   `docker/patches/` (`10-roce-receive-failure`, `20-roce-receive-diagnostics`,
+   `30-roce-receive-queue`). A fault on that path can corrupt or stall GPU
    buffers owned by the acquisition process.
 
 4. **Sensor data written to the repository mount:** `nvus capture` and
@@ -127,16 +127,19 @@ available when this document was written.
    `HSB_REPOSITORY` (default the public Holoscan Sensor Bridge repository) at a
    full commit SHA, builds with `--network=host`, and applies `docker/patches/`.
    The running container bind-mounts the repo read-write, passes every GPU, and
-   `./setup` performs the venv install with `docker exec --user root`.
+   `./setup` uses `docker exec --user root` once to create `/opt/nvus-env` owned
+   by the host user before creating the venv and installing packages unprivileged.
    `./nvus` also mounts the operator's X authority into the container. Compromise
    of that container is compromise of host networking, the RDMA device, and the
    working tree.
 
 6. **Unsigned FPGA image and optional model fetch:** Enumeration trusts the FPGA
    UUID string in `python/nvus/fpga.py`. The firmware manifest identifies
-   `ti_ultrasound_126d629c25eb.rpd` by MD5 and size, not by a signature.
+   `ti_ultrasound_126d6dc1b0a6.rpd` by MD5 and size, which is all Hololink
+   programming checks. The checked-in SHA-256 is verified only by the operator
+   before programming. Neither is a signature.
    `python/nvus/mimicknet_setup.py` downloads weights with `urlopen` from a pinned
-   GitHub URL and rejects a SHA-256 mismatch before export. A substituted image
+   GitHub URL and rejects a SHA-256 mismatch before writing them to disk. A substituted image
    that still advertises the expected UUID, or a download that passes the hash
    check because the expected hash was changed with it, is outside what nvus
    detects at runtime.
@@ -158,7 +161,8 @@ available when this document was written.
   serializes nvus operations inside that container.
 - The programmed FPGA is the commissioned ultrasound image for UUID
   `ac192bb6-24be-c23f-d07e-2e130d9d2f0f`. The UUID selects an enumeration strategy;
-  it is not a signature check. Manifest integrity is an MD5.
+  it is not a signature check. The manifest records an MD5; the operator verifies
+  the checked-in SHA-256 before programming.
 - The host OS, Docker, the NVIDIA driver, and the RDMA stack enforce the
   container's device and user mapping. nvus adds no further authorization.
 - Acoustic output, supply polarity, and probe connection stay inside the limits

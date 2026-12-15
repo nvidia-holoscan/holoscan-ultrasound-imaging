@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Finite AFE pattern capture with RX bring-up; never configure TX."""
+"""Finite AFE pattern capture with RX bring-up; TX is touched only by power-up initialization."""
 from contextlib import contextmanager, ExitStack
 import ipaddress
 import json
 from pathlib import Path
 import time
-from threading import Timer
+from threading import Thread
 
 from . import fpga, raw, rf
 from .afe import (Afe, AFE_TARGETS, AFE_LEGACY_INIT_WRITES,
                   AFE_READBACK_MASKS, TEST_PAT_BASE, TEST_PAT_PAIRS)
 from .bus import BOARD_CTRL_REG
-from .hardware import access, ownership, require_idle, restore_word
+from .hardware import access, ensure_initialized, ownership, require_idle, restore_word
 
 # HSB retains its 12-bit page index across runs, even when the ring shrinks.
 # Cover every page so a pattern capture can follow imaging without a board reset.
@@ -44,7 +44,7 @@ def pattern(bus, mode):
         restore.callback(bus.write32, fpga.CAPTURE_CTRL, fpga.CAPTURE_CMD_ABORT)
         bus.write32(fpga.SYNC_CTRL + fpga.SYNC_CFG, 0)
         bus.write32(fpga.CAPTURE_CTRL, fpga.CAPTURE_CMD_ABORT)
-        # Unlike legacy bring-up, do not reset the board or touch TX configuration.
+        # The caller initialized the devices; do not reset the board or touch TX here.
         bus.set_control(rx_spi_lvds_en=0, pdn_standby=0)
         frontend.clear_groups()
         frontend.program_sync_alignment()
@@ -78,67 +78,105 @@ def restore_afe(target, read, write, register, value):
             f"read {actual:#06x}, mask {mask:#06x}; inspect board before imaging")
 
 
+# A failed monitor may leave memory registered with the NIC until process exit.
+_QUARANTINED_RECEIVERS = []
+
+
 def receive(args, channel, frontend, context, manifest):
+    import socket
     import cupy as cp
+    import cuda.bindings.driver as cuda
     import hololink
-    import holoscan as hs
 
-    class Device:
-        def start(self):
-            deadline.start()
-            frontend.program_capture(args.records * args.count, 0, 0.02)
-            frontend.clear_assembler()
-            # Arm capture before RX sync releases the aligned stream.
-            frontend.start_capture()
-            frontend.pulse_sync_start()
-            time.sleep(0.5)
-            if not frontend.aligners_locked():
-                raise RuntimeError("Receive lanes failed alignment after RX sync")
+    frame_bytes = manifest["frame_bytes"]
+    metadata_offset = (frame_bytes + 127) // 128 * 128
+    page_size = metadata_offset + 128
+    allocation = (page_size * manifest["pages"] + 4095) // 4096 * 4096
+    memory = hololink.ReceiverMemoryDescriptor(int(context), allocation)
+    receiver = hololink.RoceReceiver(
+        args.ibv_name, 1, memory, allocation, frame_bytes, page_size,
+        manifest["pages"], metadata_offset, args.ip, manifest["queue_size"])
+    monitor_errors = []
 
-        def stop(self):
-            pass  # The outer context restores hardware even if receiver teardown fails.
+    def monitor():
+        try:
+            (status,) = cuda.cuCtxSetCurrent(context)
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"Cannot set receiver CUDA context: {status}")
+            receiver.blocking_monitor()
+        except BaseException as error:
+            monitor_errors.append(error)
 
-    class Sink(hs.core.Operator):
-        def setup(self, spec):
-            spec.input("input")
+    def quarantine():
+        _QUARANTINED_RECEIVERS.append((receiver, memory, context))
 
-        def compute(self, op_input, op_output, context):
-            data = cp.asarray(op_input.receive("input")[""]).get().tobytes()
+    def stop_receiver():
+        try:
+            try:
+                receiver.close()
+            finally:
+                worker.join()
+            # The last frame can precede a failure in the monitor's teardown.
+            if monitor_errors:
+                raise RuntimeError("RoCE monitor failed") from monitor_errors[0]
+            if receiver.receive_path_failed():
+                raise RuntimeError("RoCE receive or teardown failed")
+        except BaseException as error:
+            quarantine()
+            raise RuntimeError("Receiver cleanup unproven; restart the process") from error
+
+    with ExitStack() as cleanup:
+        data_socket = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        channel.configure_socket(data_socket.fileno())
+        try:
+            if not receiver.start():
+                raise RuntimeError("RoCE receiver start failed")
+            worker = Thread(target=monitor, name="nvus-pattern-receiver")
+            worker.start()
+        except BaseException:
+            quarantine()
+            raise
+        cleanup.callback(stop_receiver)
+        cleanup.callback(channel.unconfigure)
+        cleanup.callback(frontend._bus.write32, fpga.SYNC_CTRL + fpga.SYNC_CFG, 0)
+        cleanup.callback(frontend._bus.write32, fpga.CAPTURE_CTRL, fpga.CAPTURE_CMD_ABORT)
+        channel.authenticate(receiver.get_qp_number(), receiver.get_rkey())
+        channel.configure_roce(receiver.external_frame_memory(), frame_bytes, page_size,
+                               manifest["pages"], 4791)
+        deadline = time.monotonic() + args.timeout
+        frontend.program_capture(args.records * args.count, 0, 0.02)
+        frontend.clear_assembler()
+        frontend.start_capture()
+        frontend.pulse_sync_start()
+        time.sleep(0.5)
+        if not frontend.aligners_locked():
+            raise RuntimeError("Receive lanes failed alignment after RX sync")
+        while len(manifest["frames"]) < args.count:
+            if monitor_errors:
+                raise RuntimeError("RoCE monitor failed") from monitor_errors[0]
+            if receiver.receive_path_failed():
+                raise RuntimeError("RoCE receive path failed")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Receive pattern capture timed out")
+            ok, metadata = receiver.get_next_frame(5)
+            if not ok:
+                continue
+            # Copy the borrowed DMA page before get_next_frame can recycle its descriptor.
+            pointer = cp.cuda.MemoryPointer(
+                cp.cuda.UnownedMemory(metadata.pop("frame_memory"), frame_bytes, memory), 0)
+            data = cp.ndarray((frame_bytes,), dtype=cp.uint8, memptr=pointer).get().tobytes()
             index = len(manifest["frames"])
             name = f"frame_{index:06d}.bin"
             with (Path(args.output) / name).open("xb") as stream:
                 stream.write(data)
-            keys = ("frame_number", "received_frame_number", "dropped", "bytes_written", "page_number")
-            entry = dict(file=name, **{key: int(self.metadata[key]) for key in keys})
-            manifest["frames"].append(entry)
-            if len(data) != manifest["frame_bytes"] or rf.check_pattern(data, args.pattern)["pattern_errors"]:
+            manifest["frames"].append(dict(file=name, **metadata))
+            if (len(data) != frame_bytes or metadata["bytes_written"] != frame_bytes
+                    or rf.check_pattern(data, args.pattern)["pattern_errors"]):
                 raise RuntimeError(f"Pattern or size mismatch: {name}")
-            if entry["dropped"]:
-                raise RuntimeError(f"Receiver reported dropped frames: {entry['dropped']}")
-            if index + 1 == args.count:
-                app.stop_execution()
-
-    class Application(hs.core.Application):
-        def compose(self):
-            receiver = hololink.operators.RoceReceiverOp(
-                self, hs.conditions.CountCondition(self, count=args.count), name="receiver",
-                frame_size=manifest["frame_bytes"], frame_context=context,
-                ibv_name=args.ibv_name, ibv_port=1, hololink_channel=channel,
-                device=Device(), trim=True, pages=manifest["pages"], queue_size=manifest["queue_size"])
-            self.add_flow(receiver, Sink(self, name="save"), {("output", "input")})
-
-    app = Application()
-    app.scheduler(hs.schedulers.GreedyScheduler(
-        app, max_duration_ms=int(args.timeout * 1000), check_recession_period_ms=1,
-        stop_on_deadlock=True, stop_on_deadlock_timeout=int(args.timeout * 1000)))
-    # The scheduler deadline alone does not wake an idle asynchronous receiver.
-    deadline = Timer(args.timeout, app.executor.interrupt)
-    try:
-        app.run()
-    finally:
-        deadline.cancel()
-        if deadline.ident is not None:
-            deadline.join()
+            if metadata["dropped"]:
+                raise RuntimeError(f"Receiver reported dropped frames: {metadata['dropped']}")
+            if metadata["metadata_psn"] & 0xfffff != metadata["completion_psn"]:
+                raise RuntimeError(f"Receiver reported overwritten frame: {name}")
 
 
 def execute(args):
@@ -158,6 +196,8 @@ def execute(args):
                     frame_bytes=args.records * raw.RECORD_BYTES, requested_count=args.count,
                     ip=args.ip, pages=RECEIVE_PAGES, queue_size=4, frames=[], errors=[], complete=False)
     with ownership():
+        if _QUARANTINED_RECEIVERS:
+            raise RuntimeError("Prior receiver cleanup failed; restart the process")
         directory.mkdir(parents=True, exist_ok=False)
         try:
             with ExitStack() as resources:
@@ -169,10 +209,18 @@ def execute(args):
                 resources.callback(control.stop)
                 control.start()
                 context, device = host.retain_cuda_context()
-                resources.callback(host.release_cuda_context, device)
+                # Keep the original retain on failure; a second retain may itself fail.
+                def release_context():
+                    if not _QUARANTINED_RECEIVERS:
+                        host.release_cuda_context(device)
+                resources.callback(release_context)
                 args.ibv_name = args.ibv_name or host.default_ibv_name()
                 manifest["ibv_name"] = args.ibv_name
-                frontend = resources.enter_context(pattern(Bus(control), args.pattern))
+                bus = Bus(control)
+                require_idle(bus, allow_rx_sync=True)
+                # Before pattern() snapshots, so restoration returns to the initialized state.
+                manifest["initialized_devices"] = ensure_initialized(control)
+                frontend = resources.enter_context(pattern(bus, args.pattern))
                 receive(args, channel, frontend, context, manifest)
             manifest["complete"] = len(manifest["frames"]) == args.count
             if not manifest["complete"]:
@@ -186,4 +234,5 @@ def execute(args):
                 (directory / "metadata.json").write_text(json.dumps(manifest, indent=2) + "\n")
             except OSError as error:
                 manifest["errors"].append(f"Metadata save failed: {error}")
-    return rf.finish_capture(directory, manifest)
+    return dict(rf.finish_capture(directory, manifest),
+                initialized_devices=manifest.get("initialized_devices", False))

@@ -39,7 +39,7 @@ set_global_assignment -name VERILOG_MACRO "QUARTUS_BUILD=1"
 # Uncomment when building against a Holoscan Sensor Bridge release 2.7 (or
 # earlier) nv_hsb_ip drop-in, whose data_sync/glitch_filter modules use an
 # active-low rst_n port instead of TOT's active-high rst.
-set_global_assignment -name VERILOG_MACRO "HSB_2P7_REL=1"
+#set_global_assignment -name VERILOG_MACRO "HSB_2P7_REL=1"
 set_global_assignment -name OPTIMIZATION_MODE "SUPERIOR PERFORMANCE"
 
 #ReLingo_waive_start:vendor_intc:RL02

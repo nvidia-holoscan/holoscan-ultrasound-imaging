@@ -107,7 +107,12 @@ PlaneWaveAction compile_plane_waves(const std::vector<double> &angles,
       std::ceil(2. * (config.depth_mm * .001 * 1.1) / config.sound_speed_m_s * 50000000.);
   require(std::isfinite(requested_samples) && requested_samples >= 1 && requested_samples <= 65536,
           "Depth requires an unsupported receive window");
-  const auto samples = (uint32_t(requested_samples) + 1) & ~1u;
+  const auto historical_samples = (uint32_t(requested_samples) + 1) & ~1u;
+  require(!config.capture_samples ||
+              (config.capture_samples >= historical_samples &&
+               config.capture_samples <= 65536 && config.capture_samples % 2 == 0),
+          "Explicit capture window must be even, cover the requested depth and fit hardware");
+  const auto samples = config.capture_samples ? config.capture_samples : historical_samples;
   require(config.interval_us >= 10.1 + .4 + samples / 50. + 20.,
           "Interval cannot contain the acquisition window");
 
@@ -127,6 +132,7 @@ PlaneWaveAction compile_plane_waves(const std::vector<double> &angles,
   identity.imbue(std::locale::classic());
   identity << "native-pw-v1:" << std::hexfloat << config.depth_mm << ':'
            << config.sound_speed_m_s << ':' << config.interval_us;
+  if (config.capture_samples) identity << ":samples=" << config.capture_samples;
   result.events.resize(2 * angles.size());
   for (size_t i = 0; i < angles.size(); ++i) {
     const auto delays = plane_wave_delays(angles[i], config.sound_speed_m_s);

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Idle register diagnostics; no reset, arm, or transmit operations."""
+"""Idle register diagnostics and power-up device initialization; no arm or transmit operations."""
 
 from contextlib import contextmanager, ExitStack
 import fcntl
@@ -11,11 +11,12 @@ from pathlib import Path
 import time
 
 from . import fpga
-from .afe import LPF_REG
+from .afe import AFE_GUI_INIT_WRITES, AFE_READBACK_MASKS, AFE_TARGETS, LPF_REG
 from .bus import (Bus, BOARD_CTRL_REG, BOARD_STATUS, BOARD_LVDS_STATUS,
                   TX_HS_SPI_CFG, TX_HS_SPI_STATUS, TX_HS_SPI_STATUS_BUSY,
                   TX_SPI_DEFAULT_PRESCALER)
-from .tx import TX_LOOPBACK_FIXED_TGC_REG
+from .tx import (TX_FIXED_ATTEN_ENABLE_MASK, TX_GUI_INIT_WRITES, TX_LOOPBACK_FIXED_TGC_REG,
+                 TX_SDATA1_POWER_REG, TX_TARGETS)
 
 # Explicit access list: unknown/clear-on-read/trigger registers stay inaccessible.
 REGISTERS = {
@@ -82,6 +83,42 @@ def require_idle(bus, *, allow_rx_sync=False):
                            "inspect configuration before changing hardware.")
 
 
+def devices_initialized(bus):
+    # Imaging and `hw write` keep both values; the transmitters lose them at power-up.
+    power = next(value for _, reg, value in TX_GUI_INIT_WRITES if reg == TX_SDATA1_POWER_REG)
+    for chip in TX_TARGETS:
+        if (bus.tx_read(chip, TX_SDATA1_POWER_REG) != power
+                or not bus.tx_read(chip, TX_LOOPBACK_FIXED_TGC_REG) & TX_FIXED_ATTEN_ENABLE_MASK):
+            return False
+    # A failed initialization can leave both TX markers set before either AFE is ready.
+    for chip in AFE_TARGETS:
+        with access(bus, chip) as (read, _):
+            if any((read(reg) ^ value) & AFE_READBACK_MASKS.get(reg, 0xffff)
+                   for reg, value in AFE_GUI_INIT_WRITES):
+                return False
+    return True
+
+
+def ensure_initialized(control):
+    """Run imaging's device initialization once per power-up; True if it ran.
+
+    Call on an idle board. Initialized devices are left untouched, so register
+    writes persist between commands."""
+    from .evm import Evm, EvmConfig
+    evm = Evm(control, EvmConfig(device_init_mode="gui", tx_spi_path="tx-hs",
+                                 tx_spi_prescaler=TX_SPI_DEFAULT_PRESCALER))
+    spi = evm.bus.read32(TX_HS_SPI_CFG)
+    try:
+        if devices_initialized(evm.bus):
+            return False
+        evm.initialize_devices()
+        if not devices_initialized(evm.bus):
+            raise RuntimeError("Device initialization failed readback; check board power and SPI connections")
+        return True
+    finally:
+        restore_word(evm.bus, TX_HS_SPI_CFG, spi)
+
+
 @contextmanager
 def access(bus, device):
     with ExitStack() as cleanup:
@@ -143,6 +180,9 @@ def execute(args):
         # Allowlisted FPGA reads have no read-mode writes or clear-on-read effects.
         if args.device != "fpga" or args.operation != "read":
             require_idle(bus)
+            initialized = ensure_initialized(bus._hololink)
+        else:
+            initialized = False
         read, write = resources.enter_context(access(bus, args.device))
         return dict(ip=args.ip, device=args.device, register=args.register,
-                    **exchange(args, read, write, audit))
+                    initialized_devices=initialized, **exchange(args, read, write, audit))

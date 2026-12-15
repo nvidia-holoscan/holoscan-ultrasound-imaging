@@ -18,6 +18,15 @@ def main():
     assert Path(nvus.__file__).resolve().parent == package
     assert Path(cpp.__file__).resolve().parent == package
     assert cpp.native_source_sha256
+    if cpp.sdk_available:
+        import hololink
+        from nvus.evm import enumeration_strategy
+        assert metadata.version("hololink").split(".")[:2] == ["3", "0"]
+        assert metadata.version("holoscan-core-cu13").split(".")[:2] == ["5", "0"]
+        assert dict(hololink.Metadata({"sensor": 0, "serial_number": "offline"})) == {
+            "sensor": 0, "serial_number": "offline"}
+        assert enumeration_strategy() is not None
+        assert hasattr(hololink.RoceReceiver, "receive_path_failed")
     for name in ("das.cu", "decode.cu"):
         assert resources.files("nvus").joinpath("kernels", name).is_file()
     cli = str(Path(sys.executable).parent / "nvus")

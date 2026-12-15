@@ -52,6 +52,7 @@ public:
   void program(const PreparedSequence &) override;
   void verify(const PreparedSequence &) override;
   void set_transmit_sequence(const PreparedSequence &) override;
+  void stage_next_transmit_sequence(std::shared_ptr<const PreparedSequence>) override;
   void start_receiver() override;
   Buffer acquire(const Event &, const std::atomic_bool &,
                  Clock::time_point) override;
@@ -66,6 +67,8 @@ private:
   std::condition_variable cv_;
   std::atomic_bool cancelled_{false};
   PreparedSequence prepared_;
+  std::shared_ptr<const PreparedSequence> staged_;
+  bool staged_submitted_ = false;
   size_t frame_bytes_ = 0;
   uint32_t wire_sequence_;
   bool programmed_ = false, verified_ = false, receiver_started_ = false,

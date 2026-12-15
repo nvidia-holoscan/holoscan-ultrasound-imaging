@@ -1,11 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "nvus/policy.hpp"
+#include "nvus/perf.hpp"
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 namespace nvus {
 namespace {
+bool same_angles(const std::vector<double> &a, const std::vector<double> &b) {
+  // Preserve signed-zero sequence identity as well as physical delay values.
+  return a.size() == b.size() &&
+         (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+}
 bool same_physical_event(Event expected, Event actual) {
   if (expected.packet.size() > 9 && actual.packet.size() > 9) {
     expected.packet[8] = expected.packet[9] = 0;
@@ -20,7 +27,10 @@ bool same_physical_event(Event expected, Event actual) {
 
 struct PolicyExecutor::Batch {
   std::vector<TransmitEvent> events;
-  PlaneWaveAction action;
+  std::shared_ptr<const PlaneWaveAction> shared_action;
+  const PlaneWaveAction &action() const {
+    return *shared_action;
+  }
 };
 struct PolicyExecutor::Group {
   std::string label;
@@ -31,7 +41,10 @@ struct PolicyExecutor::Group {
 std::shared_ptr<PolicyExecutor::Batch>
 PolicyExecutor::compile_next(const PolicyObservation &previous) {
   auto batch = std::make_shared<Batch>();
-  batch->events = policy_->next(rollout_length_, previous);
+  {
+    perf::Span span("plan", previous.next_event);
+    batch->events = policy_->next(rollout_length_, previous);
+  }
   if (batch->events.size() != rollout_length_)
     throw std::invalid_argument("Policy returned the wrong event count");
   std::vector<double> angles;
@@ -40,7 +53,17 @@ PolicyExecutor::compile_next(const PolicyObservation &previous) {
       throw std::invalid_argument("Policy returned invalid grouping");
     angles.push_back(event.angle_deg);
   }
-  batch->action = compile_plane_waves(angles);
+  {
+    perf::Span span("compile", previous.next_event);
+    if (policy_batch_ && same_angles(angles, policy_batch_->action().angles_deg)) {
+      batch->shared_action = policy_batch_->shared_action;
+    } else {
+      // Configuration is immutable for this executor. Only bit-identical angles
+      // may reuse the action; older batches retain their original owner.
+      batch->shared_action = std::make_shared<const PlaneWaveAction>(
+          compile_plane_waves(angles, limits_.plane_wave_config));
+    }
+  }
   next_event_ += rollout_length_;
   return batch;
 }
@@ -56,13 +79,19 @@ PolicyExecutor::PolicyExecutor(std::shared_ptr<Hardware> hardware,
                                     : !limits.max_duration_ms ||
                                           limits.max_duration_ms > 120000;
   if (!hardware || !policy_ || !rollout || rollout > 32 || invalid_groups ||
-      invalid_duration || !limits.queue_capacity)
+      invalid_duration || !limits.queue_capacity || limits.rollout_queue_capacity > 2)
     throw std::invalid_argument("Invalid policy executor configuration");
+  if (limits_.frame_lookahead) {
+    const auto fixed = std::dynamic_pointer_cast<Pw4cmPolicy>(policy_);
+    if (!fixed || rollout != 32 || fixed->angles().size() != 32)
+      throw std::invalid_argument("Frame lookahead requires a fixed 32-angle PW4cm policy");
+  }
   policy_batch_ = compile_next({});
   batches_.push_back(policy_batch_);
   RunOptions options;
   options.adaptive = true;
   options.host_pacing = limits.host_pacing;
+  // TODO: assumes 32 logical transmits per group (PW4cm); generalize for variable-angle policies.
   options.repetitions = limits.continuous
                             ? 0
                             : (limits.groups * 32 + rollout - 1) / rollout;
@@ -72,36 +101,62 @@ PolicyExecutor::PolicyExecutor(std::shared_ptr<Hardware> hardware,
                                   : std::numeric_limits<uint64_t>::max())
                            : options.repetitions * rollout * 2;
   options.max_duration_ms = limits.max_duration_ms;
-  // Keep acquisition backpressure aligned with the reconstruction-facing
-  // queue. A larger hidden queue turns a slow display consumer into seconds
-  // of stale ultrasound frames even though PolicyLimits advertises a small
-  // bounded queue.
-  options.queue_capacity = limits.queue_capacity;
-  run_ = std::make_shared<Run>(std::move(hardware), policy_batch_->action.sequence,
-      options, [this](const Observation &raw) {
-        PolicyObservation previous{next_event_, observe(raw, *policy_batch_)};
-        auto batch = compile_next(previous);
-        std::lock_guard<std::mutex> lock(batch_mutex_);
-        batches_.push_back(batch);
-        policy_batch_ = batch;
-        return batch->action.sequence;
-      });
+  // Keep the default aligned with the reconstruction-facing queue. A separately
+  // advertised rollout bound can overlap its consumer wakeup, without silently
+  // enlarging the ready-image queue or removing finite backpressure.
+  options.queue_capacity = limits.rollout_queue_capacity
+                              ? limits.rollout_queue_capacity : limits.queue_capacity;
+  auto next_batch = [this](const Observation &raw) {
+    PolicyObservation previous;
+    previous.next_event = next_event_;
+    if (policy_->needs_completed_feedback())
+      previous.completed = observe(raw, *policy_batch_);
+    auto batch = compile_next(previous);
+    std::lock_guard<std::mutex> lock(batch_mutex_);
+    batches_.push_back(batch);
+    policy_batch_ = batch;
+    return batch;
+  };
+  Run::SharedNativePolicy shared_policy;
+  Run::PlannedNativePolicy planned_policy;
+  if (limits_.frame_lookahead) {
+    planned_policy = [this] {
+      PolicyObservation previous;
+      previous.next_event = next_event_;
+      auto batch = compile_next(previous);
+      std::lock_guard<std::mutex> lock(batch_mutex_);
+      batches_.push_back(batch);
+      policy_batch_ = batch;
+      return std::shared_ptr<const PreparedSequence>(batch->shared_action,
+                                                     &batch->shared_action->sequence);
+    };
+  } else {
+    shared_policy = [next_batch](const Observation &raw) {
+      auto batch = next_batch(raw);
+      return std::shared_ptr<const PreparedSequence>(batch->shared_action,
+                                                     &batch->shared_action->sequence);
+    };
+  }
+  run_ = std::make_shared<Run>(std::move(hardware), policy_batch_->action().sequence,
+                              options, Run::NativePolicy{}, std::move(shared_policy),
+                              std::move(planned_policy));
 }
 
 PolicyExecutor::~PolicyExecutor() { stop(); wait(); }
 
 std::vector<TransmitObservation>
 PolicyExecutor::observe(const Observation &raw, const Batch &batch) const {
+  perf::Span span("group.observe", raw.observation_id);
   const auto count = batch.events.size();
   if (!raw.complete || raw.events.size() != 2 * count ||
-      raw.buffers.size() != 2 * count || raw.sequence_id != batch.action.sequence.id)
+      raw.buffers.size() != 2 * count || raw.sequence_id != batch.action().sequence.id)
     throw std::runtime_error("Incomplete or misassociated transmit observation");
   std::vector<TransmitObservation> result(count);
   for (size_t i = 0; i < count; ++i) {
     result[i].transmit = batch.events[i];
     result[i].run_id = raw.run_id;
-    result[i].physical_events = {batch.action.sequence.events[i],
-                                 batch.action.sequence.events[i + count]};
+    result[i].physical_events = {batch.action().sequence.events[i],
+                                 batch.action().sequence.events[i + count]};
     result[i].acquisitions = {raw.events[i], raw.events[i + count]};
     result[i].buffers = {raw.buffers[i], raw.buffers[i + count]};
   }
@@ -147,10 +202,12 @@ bool PolicyExecutor::wait(int64_t timeout_ms) {
 }
 
 std::optional<ObservationGroup> PolicyExecutor::next(int64_t timeout_ms) {
+  perf::Span span("queue.groups.pop_wait");
   std::unique_lock<std::mutex> lock(mutex_);
   auto available = [&] { return !ready_.empty() || finished_; };
   if (timeout_ms < 0) cv_.wait(lock, available);
   else if (!cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), available)) return {};
+  span.stop();
   if (ready_.empty()) return {};
   auto result = std::move(ready_.front());
   ready_.pop_front();
@@ -181,10 +238,17 @@ void PolicyExecutor::accept(TransmitObservation observation) {
 }
 
 void PolicyExecutor::publish(Group &&group) {
+  perf::Span assemble("group.assemble");
   std::vector<double> angles;
   for (const auto &slot : group.slots) angles.push_back(slot->transmit.angle_deg);
   ObservationGroup output;
-  output.action = compile_plane_waves(angles);
+  if (group_action_cache_ &&
+      same_angles(angles, group_action_cache_->angles_deg))
+    output.action = *group_action_cache_;
+  else {
+    output.action = compile_plane_waves(angles, limits_.plane_wave_config);
+    group_action_cache_ = output.action;
+  }
   output.label = std::move(group.label);
   output.observation.run_id = group.run_id;
   output.observation.sequence_id = output.action.sequence.id;
@@ -203,15 +267,22 @@ void PolicyExecutor::publish(Group &&group) {
       output.observation.events.push_back(std::move(record));
       output.observation.buffers.push_back(transmit.buffers[side]);
     }
+  assemble.stop();
+  perf::Span queue_wait("queue.groups.push_wait");
   std::unique_lock<std::mutex> lock(mutex_);
-  const bool writable = cv_.wait_until(lock, deadline_, [&] {
+  auto writable = [&] {
     return stopping_ || ready_.size() < limits_.queue_capacity;
-  });
-  // Expiry is a normal stop for a duration-bounded continuous demo. A finite
-  // validation with no consumer still violates its bounded-consumer contract.
-  if (!writable && !limits_.continuous)
-    throw std::runtime_error("Observation consumer exceeded the run deadline");
-  if (!writable || stopping_)
+  };
+  if (!cv_.wait_until(lock, deadline_, writable)) {
+    if (!limits_.continuous)
+      throw std::runtime_error("Observation consumer exceeded the run deadline");
+    // Run stops acquisition independently. Drain completed frames without
+    // expanding the queue or waiting forever for an absent consumer.
+    if (!cv_.wait_for(lock, std::chrono::seconds(5), writable))
+      throw std::runtime_error("Observation consumer stalled during frame drain");
+  }
+  queue_wait.stop();
+  if (stopping_)
     return;
   output.observation.observation_id = ++published_;
   output.observation.boundary = published_;

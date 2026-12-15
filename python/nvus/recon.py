@@ -73,7 +73,7 @@ extern "C" __global__ void das_pw0(
 
 
 def make_plan(depth=None, time=None, samples=None, c=1480.0, demod_freq=FC,
-              f_number=1.0, rx_half="odd", grid_frequency_hz=FC):
+              f_number=1.0, rx_half="odd", grid_frequency_hz=FC, minimum_iq_samples=0):
     """Precompute everything per-frame recon needs; pure function of its args.
 
     rx_half names the TR_SW_SEL state the frames were captured under: "odd"
@@ -100,6 +100,12 @@ def make_plan(depth=None, time=None, samples=None, c=1480.0, demod_freq=FC,
     n_keep = as_samples(depth=depth, time=time, samples=samples, c=c, fs=FS) + 256
     if depth is None:
         depth = samples_to_depth(n_keep - 256, c=c, fs=FS)
+    if (not isinstance(minimum_iq_samples, int) or isinstance(minimum_iq_samples, bool)
+            or not 0 <= minimum_iq_samples <= 65536):
+        raise ValueError('minimum IQ samples must be an integer in [0, 65536]')
+    # Record support and image extent are independent: extending the former
+    # must not change pixel coordinates or the calibrated time origin.
+    n_keep = max(n_keep, minimum_iq_samples)
 
     # element 0 at -x
     el_x_np = ((np.arange(N_ELEMENTS) - (N_ELEMENTS - 1) / 2) * PITCH_M).astype(np.float32)[columns]

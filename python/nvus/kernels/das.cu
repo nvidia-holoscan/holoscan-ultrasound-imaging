@@ -2,8 +2,6 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "kernel.h"
-#include <cuda_runtime.h>
 
 #define NX 519
 #define NZ 1271
@@ -115,92 +113,4 @@ __global__ void reduce_kernel(const float2* __restrict__ part,
         im += v.y;
     }
     __stcs(out + i, make_float2(re, im));
-}
-
-__global__ void prep_kernel(const float* __restrict__ el_ds,
-                            float* __restrict__ seoff, float* __restrict__ uboff,
-                            const float fs, const float fd,
-                            const float t_offset, const float t_peak)
-{
-    const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= N_EL) return;
-    const float d = el_ds[e];
-    seoff[e] = (d + t_offset) * fs;
-    uboff[e] = fd * (d + t_peak);
-}
-
-static float2* g_part = nullptr;
-static size_t  g_part_elems = 0;
-static float* g_scratch = nullptr;
-
-void das_launcher(
-    const void* iq, const void* el_x, const void* px_x, const void* px_z,
-    const void* el_ds, const void* sin_t, const void* cos_t, const void* t0_ref,
-    void* out,
-    int n_angles, int n_ax,
-    float fs, float fd, float inv_c,
-    float t_offset, float t_peak, float inv_2fnum,
-    cudaStream_t stream)
-{
-    cudaMemcpyToSymbolAsync(c_el_x, el_x, N_EL * sizeof(float), 0, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyToSymbolAsync(c_sin, sin_t, n_angles * sizeof(float), 0, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyToSymbolAsync(c_cos, cos_t, n_angles * sizeof(float), 0, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyToSymbolAsync(c_t0, t0_ref, n_angles * sizeof(float), 0, cudaMemcpyDeviceToDevice, stream);
-
-    if (g_scratch == nullptr) cudaMalloc(&g_scratch, 2 * N_EL * sizeof(float));
-    float* d_seoff = g_scratch;
-    float* d_uboff = g_scratch + N_EL;
-    prep_kernel<<<1, N_EL, 0, stream>>>(
-        reinterpret_cast<const float*>(el_ds), d_seoff, d_uboff,
-        fs, fd, t_offset, t_peak);
-    cudaMemcpyToSymbolAsync(c_seoff, d_seoff, N_EL * sizeof(float), 0, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyToSymbolAsync(c_uboff, d_uboff, N_EL * sizeof(float), 0, cudaMemcpyDeviceToDevice, stream);
-
-    const int active_nz = (n_ax == 3466) ? 678 : NZ;
-    const int nchunks = (n_angles + CHUNK - 1) / CHUNK;
-
-    float2* fout = reinterpret_cast<float2*>(out);
-    float2* part;
-    if (nchunks == 1) {
-        part = fout;
-    } else {
-        const size_t need = (size_t)nchunks * NZ * NX;
-        if (g_part == nullptr || g_part_elems < need) {
-            if (g_part) cudaFree(g_part);
-            cudaMalloc(&g_part, need * sizeof(float2));
-            g_part_elems = need;
-        }
-        part = g_part;
-    }
-
-    if (active_nz < NZ) {
-        cudaMemsetAsync(fout + (size_t)active_nz * NX, 0,
-                        (size_t)(NZ - active_nz) * NX * sizeof(float2), stream);
-    }
-
-    if (n_ax <= 3466) {
-        const int BX = 16, BY = 8;
-        dim3 block(BX, BY);
-        dim3 grid((NX + BX - 1) / BX, (active_nz + BY - 1) / BY, nchunks);
-        das_kernel<16, 8><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const float2*>(iq),
-            reinterpret_cast<const float*>(px_x),
-            reinterpret_cast<const float*>(px_z),
-            part, n_angles, n_ax, fs, fd, inv_c, t_offset, t_peak, inv_2fnum);
-    } else {
-        const int BX = 48, BY = 2;
-        dim3 block(BX, BY);
-        dim3 grid((NX + BX - 1) / BX, (active_nz + BY - 1) / BY, nchunks);
-        das_kernel<48, 2><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const float2*>(iq),
-            reinterpret_cast<const float*>(px_x),
-            reinterpret_cast<const float*>(px_z),
-            part, n_angles, n_ax, fs, fd, inv_c, t_offset, t_peak, inv_2fnum);
-    }
-
-    if (nchunks > 1) {
-        const int nred = active_nz * NX;
-        reduce_kernel<<<(nred + 255) / 256, 256, 0, stream>>>(
-            part, fout, nchunks, nred);
-    }
 }

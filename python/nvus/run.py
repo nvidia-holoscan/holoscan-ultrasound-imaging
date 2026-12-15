@@ -17,6 +17,18 @@ def duration(value):
     raise argparse.ArgumentTypeError('Use a positive duration up to 120s, e.g. 30s or 2m')
 
 
+def recording_frames(value):
+    if value == 'all':
+        return 0
+    try:
+        count = int(value)
+        if count > 0:
+            return count
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('Use a positive frame count or all')
+
+
 def parser(commands, common):
     run = common(commands.add_parser('run', add_help=False, help='This will start the ultrasound hardware'))
     pw = common(run.add_subparsers(dest='recipe').add_parser('pw4cm', add_help=False,
@@ -28,11 +40,15 @@ def parser(commands, common):
     pw.add_argument('--headless', action='store_true', help='Reconstruct without a viewer; still transmits')
     pw.add_argument('--dry-run', action='store_true', help='Print settings without opening hardware')
     pw.add_argument('--mimicknet', action='store_true', help='Enable enhancement prepared by ./setup --mimicknet')
-    pw.add_argument('--rollout-length', type=int, choices=(1, 32), default=32)
     pw.add_argument('--ibv-name', help='Board-facing RDMA NIC')
+    pw.add_argument('--report', help='Write the run result to a new JSON file')
     pw.add_argument('--output', help='New directory for recorded RF')
-    pw.add_argument('--record-frames', type=int, help='Frames to save with --output (default: 1)')
+    pw.add_argument('--record-frames', type=recording_frames, metavar='N|all',
+                    help='Frames to save; all requires --frames or --duration (default: 1)')
     pw.add_argument('--record-skip', type=int, help='Warm-up frames to skip (default: 0)')
+    pw.add_argument('--perf', metavar='DIR', help='Record CPU/GPU block timings to a new directory')
+    pw.add_argument('--perf-warmup', type=float, default=2., metavar='SECONDS',
+                    help='Exclude initial seconds from timing statistics (default: 2)')
 
 
 def arguments(args):
@@ -40,7 +56,7 @@ def arguments(args):
               '--fpga-auto-sync-pri-us=100', '--tx-dual-bank', '--fpga-tx-release-lead-us=35',
               '--rx-source-ohms=800', '--tx-dtgc-enable', '--tx-dtgc-start-db=12',
               '--tx-dtgc-start-us=2', '--tx-dtgc-ramp-us=10',
-              f'--rollout-length={args.rollout_length}', '--no-display' if args.headless else '--pretty']
+              '--no-display' if args.headless else '--pretty']
     result += ([f'--frame-limit={args.frames}'] if args.frames else ['--continuous'])
     if args.duration:
         result.append(f'--max-seconds={args.duration}')
@@ -48,6 +64,10 @@ def arguments(args):
         result.append(f'--ibv-name={args.ibv_name}')
     if args.mimicknet:
         result.append('--mimicknet')
+    if args.perf:
+        result += [f'--perf={args.perf}', f'--perf-warmup={args.perf_warmup}']
+    if args.report:
+        result.append(f'--report={args.report}')
     if args.output:
         result += [f'--record-rf-dir={args.output}',
                    f'--record-rf-frames={1 if args.record_frames is None else args.record_frames}',

@@ -7,8 +7,13 @@ terminal=()
 if [[ -t 0 && -t 1 ]]; then terminal=(-it); fi
 gpu=()
 if [[ -n ${NVUS_CUDA_VISIBLE_DEVICES:-} ]]; then gpu=(-e "CUDA_VISIBLE_DEVICES=$NVUS_CUDA_VISIBLE_DEVICES"); fi
+runtime=()
+export LP_NUM_THREADS=${LP_NUM_THREADS:-8}
+for name in NVUS_TIMING NVUS_ACQUIRE_CPU LP_NUM_THREADS; do
+    if [[ -n ${!name:-} ]]; then runtime+=(-e "$name=${!name}"); fi
+done
 exec docker exec "${terminal[@]}" -w "$repo" -e NVUS_USE_INSTALLED=1 \
-    -e "DISPLAY=${NVUS_DISPLAY:-:1}" -e "XAUTHORITY=${NVUS_XAUTHORITY:-/home/nvidia/.Xauthority}" \
+    -e "DISPLAY=${NVUS_DISPLAY:-${DISPLAY:-:1}}" -e "XAUTHORITY=${NVUS_XAUTHORITY:-/home/nvidia/.Xauthority}" \
     -e "MIMICKNET_ENGINE_PATH=${MIMICKNET_ENGINE_PATH:-$repo/.runtime/mimicknet.engine}" \
-    "${gpu[@]}" nvus \
+    -e SDL_VIDEODRIVER=x11 "${runtime[@]}" "${gpu[@]}" "${NVUS_CONTAINER:-nvus}" \
     /opt/nvus-env/bin/python -m nvus.cli "$@"

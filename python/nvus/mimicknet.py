@@ -10,6 +10,8 @@ import subprocess
 import cupy as cp
 import numpy as np
 
+from . import perf
+
 
 VALIDATED_ONNX_SHA256 = {
     # Supported exports of the pinned weights.
@@ -21,6 +23,10 @@ MODEL_SHA256 = '5291c75b0fcac0637c662b8723c8ca3678b75d46b5d6115ac9defe10beed8d80
 SOURCE_COMMIT = 'a3cd4e972aa7a33c1fa2948f884ad9af5154611e'
 
 DISPLAY_GAIN_DB = -6.
+
+
+class EngineCompatibilityError(ValueError):
+    """Validated engine assets need rebuilding for the active TensorRT/GPU."""
 
 
 def _bindings():
@@ -101,13 +107,14 @@ class MimickNet:
         gpu, compute_capability = _device_identity(self.device)
         if not isinstance(build, dict):
             raise ValueError('MimickNet engine provenance lacks build identity')
-        if build.get('tensorrt') != trt.__version__:
-            raise ValueError(
-                f"MimickNet engine TensorRT {build.get('tensorrt')} does not match "
+        engine_version = build.get('tensorrt', build.get('TensorRT'))
+        if engine_version != trt.__version__:
+            raise EngineCompatibilityError(
+                f"MimickNet engine TensorRT {engine_version} does not match "
                 f'runtime {trt.__version__}')
         if (build.get('gpu'), build.get('compute_capability')) != (
                 gpu, compute_capability):
-            raise ValueError(
+            raise EngineCompatibilityError(
                 'MimickNet engine was built for '
                 f"{build.get('gpu')} CC {build.get('compute_capability')}; "
                 f'active GPU is {gpu} CC {compute_capability}')
@@ -121,6 +128,7 @@ class MimickNet:
             raise ValueError("MimickNet engine must use float32 input and output")
         self.stream = cp.cuda.Stream(non_blocking=True)
         self.buffers = {}
+        self.graphs = {}
         self.metadata = {
             "model": "mimicknet_1568473738-210304.h5",
             "model_sha256": MODEL_SHA256,
@@ -147,13 +155,27 @@ class MimickNet:
         low = cp.min(normalized)
         normalized = (normalized - low) / cp.maximum(cp.max(normalized) - low, 1e-12)
         padded = cp.ascontiguousarray(normalized[zi[:, None], xi[None, :]])
-        if not self.context.set_input_shape('image', (1, 1, *padded.shape)):
-            raise ValueError("Image dimensions exceed the validated MimickNet engine profile")
-        self.context.set_tensor_address('image', padded.data.ptr)
-        self.context.set_tensor_address('result', output.data.ptr)
-        if not self.context.execute_async_v3(cp.cuda.get_current_stream().ptr):
-            raise RuntimeError("MimickNet TensorRT execution failed")
-        # The stream allocator keeps padded alive through queued use.
+        if shape not in self.graphs:
+            # TensorRT graph addresses stay fixed; CuPy preprocessing stays outside.
+            fixed = cp.empty_like(padded)
+            cp.copyto(fixed, padded)
+            if not self.context.set_input_shape('image', (1, 1, *padded.shape)):
+                raise ValueError("Image dimensions exceed the validated MimickNet engine profile")
+            self.context.set_tensor_address('image', fixed.data.ptr)
+            self.context.set_tensor_address('result', output.data.ptr)
+            stream = cp.cuda.get_current_stream()
+            if not self.context.execute_async_v3(stream.ptr):
+                raise RuntimeError("MimickNet TensorRT warmup failed")
+            stream.synchronize()
+            stream.begin_capture()
+            enqueued = self.context.execute_async_v3(stream.ptr)
+            graph = stream.end_capture()
+            if not enqueued:
+                raise RuntimeError("MimickNet TensorRT capture failed")
+            self.graphs[shape] = fixed, graph
+        fixed, graph = self.graphs[shape]
+        cp.copyto(fixed, padded)
+        graph.launch(cp.cuda.get_current_stream())
         enhanced = output[0, 0, z0:z0 + shape[0], x0:x0 + shape[1]]
         return cp.clip(enhanced * 50. - 50. + DISPLAY_GAIN_DB, -50., 0.)
 
@@ -168,7 +190,8 @@ class MimickNet:
         ready.record(source_stream)
         self.stream.wait_event(ready)
         with self.stream:
-            result = self._infer(image_db.copy())
+            with perf.gpu('postprocess.mimicknet'):
+                result = self._infer(image_db.copy())
             complete = cp.cuda.Event()
             complete.record(self.stream)
         source_stream.wait_event(complete)

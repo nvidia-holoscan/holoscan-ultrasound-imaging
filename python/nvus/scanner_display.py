@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Full-screen clinical viewer; independent refresh, never an acquisition owner."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import multiprocessing as mp
 import os
 import signal
+from threading import Thread
 import time
+
+from . import perf
 
 
 BACKGROUND = (0, 0, 0)
@@ -15,6 +19,7 @@ PRIMARY = (232, 242, 242)
 SECONDARY = (139, 158, 161)
 ACCENT = (44, 225, 193)
 LIVE = (92, 229, 113)
+STARTING = (255, 205, 70)
 BUTTON_BACKGROUND = (10, 30, 29)
 
 
@@ -136,7 +141,8 @@ def _draw_dynamic_range(surface, pygame, layout, font, dynamic_range_db):
 
 
 def _chrome(pygame, window_size, shape, layout, scanner, fps, screen_hz,
-            mimicknet_available=False, mimicknet_enabled=False):
+            mimicknet_available=False, mimicknet_enabled=False,
+            live=False, trigger_rate=0.):
     """Build the transparent labels/scale layer, refreshed at a low rate."""
     surface = pygame.Surface(window_size, pygame.SRCALPHA)
     width, height = window_size
@@ -167,8 +173,10 @@ def _chrome(pygame, window_size, shape, layout, scanner, fps, screen_hz,
     _label(surface, header, scanner.get('mode', 'B-MODE').upper(),
            (rail_x - margin, header_h // 2), PRIMARY, 'midright')
     live_x = rail_x + margin
-    pygame.draw.circle(surface, LIVE, (live_x + 5, header_h // 2), 5)
-    _label(surface, small, 'LIVE', (live_x + 18, header_h // 2), LIVE, 'midleft')
+    status_color = LIVE if live else STARTING
+    pygame.draw.circle(surface, status_color, (live_x + 5, header_h // 2), 5)
+    _label(surface, small, 'LIVE' if live else 'STARTING',
+           (live_x + 18, header_h // 2), status_color, 'midleft')
     exit_rect = pygame.Rect(_exit_button_rect(window_size, layout))
     pygame.draw.rect(surface, BUTTON_BACKGROUND, exit_rect, border_radius=5)
     pygame.draw.rect(surface, ACCENT, exit_rect, 2, border_radius=5)
@@ -232,7 +240,7 @@ def _chrome(pygame, window_size, shape, layout, scanner, fps, screen_hz,
         y += max(label_font.get_height(), value_font.get_height()) + row_gap
 
     heading('Transducer')
-    row('Probe', scanner.get('probe_name', 'L7-3'), prominent=True)
+    row('Probe', scanner.get('probe_name', 'L12-5 D'), prominent=True)
     row('Array', scanner.get('probe_type', 'Linear 128'))
     y += section_gap
 
@@ -247,6 +255,7 @@ def _chrome(pygame, window_size, shape, layout, scanner, fps, screen_hz,
 
     heading('Acquisition')
     row('Frame Rate', f'{_format_number(fps)} fps', prominent=True, color=LIVE)
+    row('Transmit events/sec', f'{trigger_rate:,.0f}' if trigger_rate > 0 else '--')
     row('Display', f'{screen_hz or "--"} Hz')
     y += section_gap
 
@@ -317,12 +326,6 @@ def _viewer(shape, scale, pixels, metadata, lock, stop, closed, channel, scanner
         smoothed_fps = None
         shared_shape = (2, *shape) if comparison_available else shape
         shared = np.frombuffer(pixels, np.uint8).reshape(shared_shape)
-        channel.send(dict(ready=True, screen_hz=refresh, vsync_requested=True,
-                          pretty=pretty, fullscreen=fullscreen, window_size=window.size,
-                          image_size=layout['image'][2:],
-                          mimicknet_available=mimicknet_available,
-                          mimicknet_enabled=mimicknet_enabled,
-                          comparison=mimicknet_enabled and comparison_available))
         while True:
             should_close = False
             for event in pygame.event.get():
@@ -352,11 +355,14 @@ def _viewer(shape, scale, pixels, metadata, lock, stop, closed, channel, scanner
                     layout = _layout(window.size, shape, mimicknet_enabled)
                     chrome = None
             if should_close:
+                closed.set()  # Signal the owner before SDL teardown, even without a first frame.
                 break
             with lock:
-                incoming, pipeline_fps = int(metadata[0]), metadata[1]
+                incoming, pipeline_fps, trigger_rate = int(metadata[0]), metadata[1], metadata[2]
                 gray = shared.copy() if incoming != sequence else None
             if gray is not None:
+                if textures[0] is None:
+                    chrome = None
                 skipped += max(0, incoming - sequence - 1)
                 sequence = incoming
                 if pipeline_fps > 0:
@@ -372,17 +378,15 @@ def _viewer(shape, scale, pixels, metadata, lock, stop, closed, channel, scanner
                     else:
                         textures[index].update(surface)
             now = time.monotonic()
-            if textures[0] is None:
-                if stop.is_set():
-                    break
-                time.sleep(.005)
-                continue
+            if textures[0] is None and stop.is_set():
+                break
             if chrome is None or now - chrome_at >= .25:
                 if pretty:
                     chrome_surface = _chrome(
                         pygame, window.size, shape, layout, scanner,
                         smoothed_fps, refresh, mimicknet_available,
-                        mimicknet_enabled)
+                        mimicknet_enabled, live=textures[0] is not None,
+                        trigger_rate=trigger_rate)
                 else:
                     redraw_hz = ((len(recent) - 1) / (recent[-1] - recent[0])
                                  if len(recent) > 1 else 0.)
@@ -396,19 +400,35 @@ def _viewer(shape, scale, pixels, metadata, lock, stop, closed, channel, scanner
             renderer.clear()
             image_rects = _image_rects(
                 layout, comparison_available and mimicknet_enabled)
-            textures[0].draw(dstrect=image_rects[0])
-            if len(image_rects) == 2:
+            if textures[0] is not None:
+                textures[0].draw(dstrect=image_rects[0])
+            if textures[0] is not None and len(image_rects) == 2:
                 (textures[1] or textures[0]).draw(dstrect=image_rects[1])
             if pretty:
                 chrome.draw(dstrect=(0, 0, *window.size))
             else:
                 chrome.draw(dstrect=(8, 8, chrome.width, chrome.height))
+            if textures[0] is None:
+                waiting_surface = _font(pygame, 24).render(
+                    'Preparing imaging — waiting for the first frame', True, PRIMARY)
+                waiting = Texture.from_surface(renderer, waiting_surface)
+                x, y, w, h = image_rects[0]
+                waiting.draw(dstrect=(x + (w - waiting.width) // 2,
+                                      y + h // 2, waiting.width, waiting.height))
             renderer.present()
+            waiting = None
             presented = time.monotonic()
             presents += 1
             recent.append(presented)
             if first_present is None:
                 first_present = presented
+                channel.send(dict(ready=True, screen_hz=refresh, vsync_requested=True,
+                                  software_render_threads_requested=os.environ.get('LP_NUM_THREADS'),
+                                  pretty=pretty, fullscreen=fullscreen, window_size=window.size,
+                                  image_size=layout['image'][2:],
+                                  mimicknet_available=mimicknet_available,
+                                  mimicknet_enabled=mimicknet_enabled,
+                                  comparison=mimicknet_enabled and comparison_available))
             last_present = presented
             if gray is not None:
                 images += 1
@@ -436,6 +456,7 @@ def _viewer(shape, scale, pixels, metadata, lock, stop, closed, channel, scanner
                       comparison=mimicknet_enabled and comparison_available,
                       smoothed_fps=smoothed_fps, pretty=pretty,
                       fullscreen=fullscreen, close_reason=close_reason,
+                      software_render_threads_requested=os.environ.get('LP_NUM_THREADS'),
                       window_size=window.size, image_size=layout['image'][2:],
                       measurement='Host after SDL present; redraws may repeat the latest image, not optical scanout.')
         textures = chrome = renderer = None
@@ -449,10 +470,31 @@ def _viewer(shape, scale, pixels, metadata, lock, stop, closed, channel, scanner
         channel.close()
 
 
+class PinnedReadback:
+    """One reusable host result, complete on return and overwritten on reuse."""
+    def __init__(self):
+        self._host = None
+
+    def copy(self, device):
+        import cupy as cp
+        import numpy as np
+        if (self._host is None or self._host.shape != device.shape
+                or self._host.dtype != device.dtype):
+            memory = cp.cuda.alloc_pinned_memory(max(1, device.nbytes))
+            self._host = np.ndarray(device.shape, device.dtype, buffer=memory)
+        # Pageable readback can wait inside cudaMemcpyAsync while holding a
+        # driver lock needed by the RF receiver. Queue into pinned storage,
+        # then wait outside that copy call; the source stays owned until done.
+        device.get(out=self._host, blocking=False)
+        cp.cuda.get_current_stream().synchronize()
+        return self._host
+
+
 class Display:
     """One bounded shared display buffer; SDL stays off RX/GPU work."""
     def __init__(self, scale=.7, enabled=True, enhancement=None,
-                 enhancement_enabled=False, snapshot=None, pretty=False):
+                 enhancement_enabled=False, snapshot=None, pretty=False,
+                 pinned_readback=False):
         if enhancement_enabled and enhancement is None:
             raise ValueError('MimickNet cannot start enabled without an engine')
         self.scale, self.enabled, self.enhancement = scale, enabled, enhancement
@@ -460,10 +502,22 @@ class Display:
         self.snapshot, self.pretty = snapshot, pretty
         self._comparison = bool(enabled and pretty and enhancement)
         self._process = None
+        self._exit_watcher = None
         self._points = deque(maxlen=60)
         self._published = 0
+        self._first_publish = self._last_publish = None
+        self._pending = deque()
+        self._latencies = deque(maxlen=65536)
+        self._worker = None
+        self._completed = self._inferred = 0
+        self._readback = PinnedReadback() if pinned_readback else None
         self.report = dict(enabled=enabled, mimicknet_available=enhancement is not None,
                            mimicknet_enabled=self.enhancement_enabled)
+
+    def start(self, shape, scanner):
+        if not self.enabled or self._process is not None:
+            return
+        self._start(shape, scanner)
 
     def _start(self, shape, scanner):
         import numpy as np
@@ -472,7 +526,7 @@ class Display:
         pixels = context.RawArray('B', planes * shape[0] * shape[1])
         shared_shape = (2, *shape) if self._comparison else shape
         self._pixels = np.frombuffer(pixels, np.uint8).reshape(shared_shape)
-        self._metadata = context.RawArray('d', 2)
+        self._metadata = context.RawArray('d', 3)
         self._lock = context.Lock()
         self._stop, self._closed = context.Event(), context.Event()
         self._channel, child = context.Pipe(duplex=False)
@@ -503,38 +557,155 @@ class Display:
         if self.report.get('error'):
             raise RuntimeError(f'Viewer failed: {self.report["error"]}')
 
+    @property
+    def closed(self):
+        if self._process is None:
+            return False
+        if self._closed.is_set():
+            return True
+        if not self._process.is_alive():
+            raise RuntimeError('Viewer process exited unexpectedly')
+        return False
+
+    def stop_on_exit(self, stop):
+        """Exit must interrupt acquisition even while the first image is processing."""
+        if self._process is None:
+            return
+
+        def watch():
+            self._closed.wait()
+            if not self._stop.is_set():
+                stop()
+
+        self._exit_watcher = Thread(target=watch, name='viewer-exit')
+        self._exit_watcher.start()
+
     def show(self, image_db, scanner=None):
         import cupy as cp
         if self._process is not None:
             self._messages()
-        if self._comparison:
-            enhanced = (self.enhancement(image_db)
-                        if self.enhancement_enabled else image_db)
-            shown = cp.stack((image_db, enhanced))
-        else:
-            shown = (self.enhancement(image_db)
-                     if self.enhancement_enabled else image_db)
+            if self._closed.is_set():
+                return False
+        if self.enhancement is None:
+            return self._show(image_db, scanner, False)
+        # One active image and one queued image; no RF storage reaches this worker.
+        while self._pending and (self._pending[0].done() or len(self._pending) >= 2):
+            if not self._pending.popleft().result():
+                return False
+        if self._worker is None:
+            if self.enabled:
+                self.start(image_db.shape, {} if scanner is None else scanner)
+            self._stream = cp.cuda.Stream(non_blocking=True)
+            self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='image-display')
+        # Reconstruction reuses its output; copy on its stream before it advances.
+        owned = image_db.copy()
+        ready = cp.cuda.Event()
+        ready.record()
+        enhance = self.enhancement_enabled
+        submitted = time.monotonic()
+        try:
+            with self._stream:
+                self._stream.wait_event(ready)
+                shown = self._enhance(owned, enhance)
+                gray_device = gray = None
+                if self.enabled:
+                    import numpy as np
+                    gray_device = (cp.clip((shown + 50.) / 50., 0., 1.) * 255).astype(cp.uint8)
+                    memory = cp.cuda.alloc_pinned_memory(gray_device.nbytes)
+                    gray = np.ndarray(gray_device.shape, gray_device.dtype, buffer=memory)
+                    gray_device.get(out=gray, blocking=False)
+                done = cp.cuda.Event()
+                done.record()
+            # Retain GPU inputs/outputs until the readback event completes.
+            self._pending.append(self._worker.submit(
+                self._deliver, done, gray, (owned, shown, gray_device, ready), enhance, submitted))
+        except BaseException:
+            # Keep buffers alive until all work submitted before the failure finishes.
+            self.enhancement.stream.synchronize()
+            self._stream.synchronize()
+            raise
+        return True
+
+    def _deliver(self, done, gray, retained, enhance, submitted):
+        import cupy as cp
+        with cp.cuda.Device(retained[0].device.id):
+            done.synchronize()
+        self._completed += 1
+        self._inferred += int(enhance)
+        shown = self._publish(gray) if self.enabled else True
+        self._latencies.append((time.monotonic() - submitted) * 1000)
+        return shown
+
+    def _enhance(self, image_db, enhance):
+        import cupy as cp
+        enhanced = self.enhancement(image_db) if enhance else image_db
+        return cp.stack((image_db, enhanced)) if self._comparison else enhanced
+
+    def _show(self, image_db, scanner, enhance):
+        import cupy as cp
+        shown = self._enhance(image_db, enhance)
         if not self.enabled:
-            cp.cuda.get_current_stream().synchronize()
+            with perf.cpu('display.headless_wait'):
+                cp.cuda.get_current_stream().synchronize()
+            self._completed += 1
+            self._inferred += int(enhance)
             return True
-        gray = cp.asnumpy((cp.clip((shown + 50.) / 50., 0., 1.) * 255).astype(cp.uint8))
+        with perf.gpu('display.grayscale'):
+            gray_device = (cp.clip((shown + 50.) / 50., 0., 1.) * 255).astype(cp.uint8)
+        with perf.cpu('display.copy_to_host'):
+            gray = self._readback.copy(gray_device) if self._readback else cp.asnumpy(gray_device)
+        self._completed += 1
+        self._inferred += int(enhance)
         if self._process is None:
             self._start(gray.shape[-2:], {} if scanner is None else scanner)
+        return self._publish(gray)
+
+    def set_trigger_rate(self, rate):
+        if self._process is not None:
+            with self._lock:
+                self._metadata[2] = rate
+
+    def _publish(self, gray):
         if self._closed.is_set():
             return False
         if not self._process.is_alive():
             raise RuntimeError('Viewer process exited unexpectedly')
-        self._points.append(time.monotonic())
+        now = time.monotonic()
+        if self._first_publish is None:
+            self._first_publish = now
+        self._last_publish = now
+        self._points.append(now)
         fps = ((len(self._points) - 1) / (self._points[-1] - self._points[0])
                if len(self._points) > 1 else 0.)
-        with self._lock:
+        with perf.cpu('display.publish'), self._lock:
             self._pixels[:] = gray
             self._published += 1
-            self._metadata[:] = self._published, fps
+            self._metadata[:2] = self._published, fps
         return True
 
     def close(self):
+        failure = None
+        if self._worker is not None:
+            try:
+                while self._pending:
+                    self._pending.popleft().result()
+            except BaseException as exc:
+                failure = exc
+            finally:
+                self._worker.shutdown(wait=True)
+                self._worker = None
+                self._pending.clear()
+        self.report.update(completed_images=self._completed, inferred_images=self._inferred,
+                           enhancement_delivery_ms_mean=(sum(self._latencies) / len(self._latencies) if self._latencies else None),
+                           enhancement_delivery_ms_max=(max(self._latencies) if self._latencies else None),
+                           submitted_fps=((self._published - 1) /
+                               (self._last_publish - self._first_publish)
+                               if self._published > 1 else None))
+        if failure is not None:
+            self.report['error'] = f'{type(failure).__name__}: {failure}'
         if self._process is None:
+            if failure is not None:
+                raise failure
             return
         self._stop.set()
         self._process.join(timeout=5.)
@@ -542,6 +713,10 @@ class Display:
             self._process.terminate()
             self._process.join(timeout=2.)
             self.report['error'] = 'Viewer did not stop within five seconds'
+        if self._exit_watcher is not None:
+            self._closed.set()
+            self._exit_watcher.join()
+            self._exit_watcher = None
         self.report['published_images'] = self._published
         try:
             self._messages()

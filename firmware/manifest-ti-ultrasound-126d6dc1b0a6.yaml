@@ -1,0 +1,15 @@
+hololink:
+  archive:
+    enrollment_date: '2026-12-02T23:09:58.341025+00:00'
+    version: 126d6dc1b0a6
+  content:
+    ti_ultrasound_126d6dc1b0a6.rpd:
+      filename: ti_ultrasound_126d6dc1b0a6.rpd
+      md5: fcae23b339dd161e538434ae21791a75
+      size: 6320128
+  fpga_uuid:
+  - ac192bb6-24be-c23f-d07e-2e130d9d2f0f
+  images:
+  - content: ti_ultrasound_126d6dc1b0a6.rpd
+    context: stratix
+  strategy: sensor_bridge_100

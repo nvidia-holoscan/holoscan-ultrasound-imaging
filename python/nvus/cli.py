@@ -6,6 +6,7 @@ import argparse
 import importlib
 from importlib import metadata, util
 import json
+import os
 from pathlib import Path
 import sys
 from .run import parser as run_parser, execute as run_report, print_run
@@ -14,6 +15,9 @@ from .run import parser as run_parser, execute as run_report, print_run
 NOTICE = "Early reference; APIs and data formats may change during 0.x."
 SDK_MODULES = ("hololink", "holoscan", "cuda.bindings")
 OPTIONAL_MODULES = ("cupy", "scipy", "pygame", "PIL", "tensorrt")
+HSB_ADDRESS = "192.168.0.2"
+# HSB Host Setup configures 802-3-ethernet.mtu 4200 for the 4096-byte RoCE path MTU.
+MIN_LINK_MTU = 4200
 
 
 def check_import(name, installed):
@@ -42,6 +46,57 @@ def check_presence(name, required):
     return check
 
 
+def board_interface(address=HSB_ADDRESS):
+    """Interface of the most specific connected route to the board (Linux /proc)."""
+    target = int.from_bytes(bytes(map(int, address.split("."))), "big")
+    best = None
+    with open("/proc/net/route") as table:
+        for line in list(table)[1:]:
+            name, dest, _, flags, *_, mask, _, _, _ = line.split()[:11]
+            dest, mask = (int.from_bytes(bytes.fromhex(v), "little") for v in (dest, mask))
+            if int(flags, 16) & 3 == 1 and mask and target & mask == dest and (best is None or mask > best[0]):
+                best = (mask, name)
+    return best[1] if best else None
+
+
+def check_mtu():
+    try:
+        name = board_interface()
+        if name is None:
+            raise OSError(f"no route to {HSB_ADDRESS}")
+        mtu = int(Path(f"/sys/class/net/{name}/mtu").read_text())
+    except (OSError, ValueError) as error:
+        return dict(name="board-link-mtu", status="warning", detail=str(error),
+                    fix=f"Connect the HSB and configure the host interface for {HSB_ADDRESS}.")
+    check = dict(name="board-link-mtu", status="ok" if mtu >= MIN_LINK_MTU else "error",
+                 detail=f"{name} mtu {mtu}")
+    if check["status"] == "error":
+        # `ip link set mtu` is lost at reboot; the HSB Host Setup nmcli profile persists.
+        check["fix"] = (f"Need >= {MIN_LINK_MTU}. Set it as in HSB Host Setup: "
+                        f"sudo nmcli connection modify hololink-{name} 802-3-ethernet.mtu {MIN_LINK_MTU} "
+                        f"&& sudo nmcli connection up hololink-{name}")
+    return check
+
+
+def check_display():
+    """Viewer prerequisites only; a missing display does not fail headless use."""
+    display = os.environ.get("DISPLAY", "")
+    authority = os.environ.get("XAUTHORITY", "")
+    number = display.partition(":")[2].partition(".")[0]
+    problem = None
+    if not display:
+        problem = "DISPLAY is not set"
+    elif display.startswith(":") and not Path(f"/tmp/.X11-unix/X{number}").exists():
+        problem = f"no X server socket for DISPLAY={display}"
+    elif authority and not os.access(authority, os.R_OK):
+        problem = f"XAUTHORITY {authority} is not readable"
+    if problem is None:
+        return dict(name="display", status="ok", detail=f"DISPLAY={display}")
+    return dict(name="display", status="warning", detail=problem,
+                fix="Log in to the desktop, set NVUS_DISPLAY to its display (ls /tmp/.X11-unix), "
+                    "or run with --headless.")
+
+
 def doctor():
     """Check software only; never open devices."""
     installed = Path(metadata.distribution("nvus").locate_file("nvus")).resolve()
@@ -53,11 +108,13 @@ def doctor():
     sdk = bool(native and native.sdk_available)
     checks.extend(check_presence(name, sdk) for name in SDK_MODULES)
     checks.extend(check_presence(name, False) for name in OPTIONAL_MODULES)
+    checks.append(check_mtu())
+    checks.append(check_display())
     return dict(ok=all(check["status"] != "error" for check in checks),
                 sdk_compiled=sdk, checks=checks,
                 native_source_sha256=getattr(native, "native_source_sha256", None),
                 build_revision=getattr(native, "repository_revision", None),
-                scope="Software imports/presence only; GPU, NIC and board readiness are not tested.")
+                scope="Software imports/presence only; GPU and board readiness are not tested; the NIC is checked only for link MTU and the display only for presence.")
 
 
 def common_options(parser):
@@ -89,7 +146,7 @@ def parse_args(argv):
     commands = parser.add_subparsers(dest="command")
     common_options(parser)
     for name, description in dict(help="Show usage", version="Show installed version",
-                                 doctor="Check software dependencies without opening hardware").items():
+                                 doctor="Check software dependencies, board link MTU and display").items():
         common_options(commands.add_parser(name, add_help=False, help=description))
     argv = sys.argv[1:] if argv is None else argv
     help_requested = any(flag in argv for flag in ("-h", "--help"))
@@ -160,13 +217,28 @@ def hardware_report(args):
     return report
 
 
+INITIALIZED = "Initialized receive AFEs and transmitters (first hardware command since power-up)."
+
+
 def print_hardware(report):
     if report["ok"]:
+        if report.get("initialized_devices"):
+            print(INITIALIZED)
         print(f"{report['device']} {report['register']:#x} = {report['value']:#x}")
         if report.get("verified"):
             print(f"Previous: {report['before']:#x}; readback verified; log: .runtime/hw-writes.jsonl")
     else:
         print(report["error"], file=sys.stderr)
+
+
+def print_doctor(report):
+    print(f"Native HSB SDK support: {'yes' if report['sdk_compiled'] else 'no (CPU build)'}")
+    for check in report["checks"]:
+        print(f"{check['status']}: {check['name']}"
+              + (f" ({check['detail']})" if check["status"] == "ok" and "detail" in check else ""))
+        if check["status"] == "warning":
+            print(f"  {check['detail']}. {check['fix']}")
+    print(report["scope"])
 
 
 def print_report(report, output_format):
@@ -181,10 +253,7 @@ def print_report(report, output_format):
     else:
         print(f"nvus {report['version']} — {NOTICE}")
         if report["command"] == "doctor":
-            print(f"Native HSB SDK support: {'yes' if report['sdk_compiled'] else 'no (CPU build)'}")
-            for check in report["checks"]:
-                print(f"{check['status']}: {check['name']}")
-            print(report["scope"])
+            print_doctor(report)
     for check in report.get("checks", []):
         if check["status"] == "error":
             print(f"{check['name']}: {check.get('detail', 'missing')}. {check['fix']}", file=sys.stderr)
@@ -194,6 +263,8 @@ def print_capture(report):
     if "error" in report:
         print(report["error"], file=sys.stderr)
         return
+    if report.get("initialized_devices"):
+        print(INITIALIZED)
     errors = sum(frame["pattern_errors"] for frame in report["frames"])
     print(f"{'PASS' if report['ok'] else 'FAIL'}: {report['pattern']}; "
           f"{len(report['frames'])}/{report['requested_count']} frames; {errors} pattern errors")

@@ -4,16 +4,16 @@ For installation and updates, follow the [setup guide](../docs/setup.md).
 This document describes the SDK build internals.
 
 HSB is an external dependency, pinned to public
-[2.7.0](https://github.com/nvidia-holoscan/holoscan-sensor-bridge/releases/tag/2.7.0),
-commit `1df133d4c78a6921249be4b147d65554aa8efa68`.
-All six [patches](patches/) are required, in filename order:
+[3.0.0](https://github.com/nvidia-holoscan/holoscan-sensor-bridge/releases/tag/3.0.0),
+commit `305f21d362433a437ebf8b4c5423d001e4c99921`.
+All five [patches](patches/) are required, in filename order:
 
-- `00-roce-transmitter-api.patch`: native C++ transmitter API.
-- `10-roce-receive-failure.patch`: detect fatal receive errors and wake consumers.
+- `10-roce-receive-failure.patch`: remaining async-error and teardown fixes; fatal-event detection is upstream.
 - `20-roce-receive-diagnostics.patch`: completion, metadata and async-event logging.
-- `30-roce-receive-queue.patch`: queue depth and early burst retention.
-- `40-roce-tx-memory-ordering.patch`: GPU TX buffer visibility.
+- `30-roce-receive-queue.patch`: queue depth; early burst retention is upstream.
 - `50-ultrasound-fpga-uuid.patch`: additional TI FPGA UUID; default unchanged.
+- `60-raw-roce-python.patch`: raw RoCE bindings for bounded receive-only captures,
+  plus metadata mapping support for the native transport handoff.
 
 The Dockerfile applies them in filename order during image build only;
 already-applied patches are accepted. Incompatible patches fail the build.
@@ -28,6 +28,6 @@ Prerequisites: access to the SDK repository, NVIDIA drivers, Docker with BuildKi
 NVIDIA Container Toolkit, NIC/RDMA drivers, and access to NVIDIA's container
 and public package repositories. If missing, setup builds `nvus-hsb:COMMIT`
 from the pinned HSB `docker/Dockerfile`, selecting PGX's `cuda13` stage and
-Holoscan 4.4.0. It does not build or launch the HSB demo.
-The build targets PGX/GB10, not IGX. Setup never transmits; software checks
+Holoscan 5.0.0. It does not build or launch the HSB demo.
+The build targets PGX/GB10. Setup never transmits; software checks
 do not qualify live hardware or display.
