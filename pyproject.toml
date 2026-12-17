@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "nvus"
-version = "0.1.0"
+version = "0.2.0"
 description = "Holoscan Ultrasound Imaging reference architecture"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "matplotlib>=3.8"]

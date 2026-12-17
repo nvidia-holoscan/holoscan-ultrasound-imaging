@@ -72,8 +72,11 @@ class Cadence:
     """
     def __init__(self):
         self._event_gaps = deque(maxlen=65536)
+        self._trigger_times = deque(maxlen=4096)
         self._excess = deque(maxlen=65536)
         self._frame_gaps = deque(maxlen=65536)
+        self._reconstruction_gaps = deque(maxlen=65536)
+        self._previous_reconstruction = None
         self._acquisition_gaps = deque(maxlen=65536)
         self._previous_acquisition = None
         self._previous_event = self._previous_completion = self._run_id = None
@@ -108,6 +111,7 @@ class Cadence:
                 self._excess.append(excess_ns / 1e6)
                 self.exceeded_requested_spacing += int(excess_ns > 0)
             self._previous_event = record.timestamp_ns, event.interval_ns
+            self._trigger_times.append(record.timestamp_ns)
             self.events += 1
         if self._previous_completion is not None:
             if completed_ns < self._previous_completion:
@@ -116,7 +120,25 @@ class Cadence:
         self._previous_completion = completed_ns
         self.frames += 1
 
+    @property
+    def transmit_events_per_second(self):
+        # Host trigger cadence includes gaps between frames and both RX halves.
+        if len(self._trigger_times) < 2:
+            return 0.
+        elapsed = self._trigger_times[-1] - self._trigger_times[0]
+        return (len(self._trigger_times) - 1) * 1e9 / elapsed if elapsed > 0 else 0.
+
+    def record_reconstruction(self, completed_ns):
+        """Host observation of GPU-complete B-mode, before enhancement/display."""
+        if self._previous_reconstruction is not None:
+            if completed_ns < self._previous_reconstruction:
+                raise ValueError('reconstruction timestamps must be monotonic')
+            self._reconstruction_gaps.append(
+                (completed_ns - self._previous_reconstruction) / 1e6)
+        self._previous_reconstruction = completed_ns
+
     def report(self):
+        reconstruction = _distribution(self._reconstruction_gaps)
         completion = _distribution(self._frame_gaps)
         median = completion['median_ms']
         acquisition = _distribution(self._acquisition_gaps)
@@ -130,6 +152,13 @@ class Cadence:
             acquisition_fps=1000/acquisition['mean_ms'] if acquisition['mean_ms'] else None,
             excess_over_requested_spacing=_distribution(self._excess),
             intervals_exceeding_requested_spacing=self.exceeded_requested_spacing,
+            reconstruction_completion_intervals=reconstruction,
+            reconstruction_fps=(1000 / reconstruction['mean_ms']
+                                if reconstruction['mean_ms'] else None),
+            reconstruction_measurement='Host after GPU-complete B-mode validation, before '
+                                       'enhancement/display; starts with the first completed image after '
+                                       'viewer readiness, or the first image when headless; '
+                                       'includes subsequent inter-frame waits.',
             consumer_completion_intervals=completion,
             pipeline_fps=1000/completion['mean_ms'] if completion['mean_ms'] else None,
             fps_from_median_completion_interval=1000 / median if median else None,

@@ -1,50 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Standalone GPU kernel benchmark + parity reference for the direct B-mode path.
+"""Synthetic GPU replay and numerical parity; never opens ultrasound hardware.
 
-Times the reusable Beamformer stages in nvus.live_recon on
-seeded synthetic raw shots. No hololink hardware, no EVM, no transmit.
-Runs identically on a local dev GPU and inside the spark container: the
-hardware packages are stubbed via sys.modules.setdefault, so a real
-hololink/holoscan install always wins over the stubs.
-
-Stages (median device ms over --reps cp.cuda.Event-timed repetitions,
-after warmup):
-  decode           recon.unpack(raw, subtract_dc=False)   12-bit decode
-  baseband         ReferenceKernels.baseband (reference)  decode + DC + demod
-  shot_into        ReferenceKernels.shot_into (reference) baseband + 31-tap FIR
-  beamform_1angle  ReferenceKernels.beamform (reference), one das_pw_offset launch
-  beamform_all     the live compound: one das-candidate launch + reduce
-                   (Kernel Factory 1b6eecf4, all 32 angles)
-  frame            one full synthetic frame: 64x shot_into (odd sub-aperture
-                   into columns 0-63, then even into 64-127, in live sequence
-                   order) + one beamform_all + cp.abs + recon.to_db
-  baseband_frame   the live whole-frame decode: one decode-candidate launch
-                   (Kernel Factory 5cf3b266)
-fps = 1000 / frame_ms.
-
-beamform_all and baseband_frame time the live kernels themselves. Each
-run also compares them against the reference chain on the same inputs
-(reported as "kf_parity": the frame decode vs the per-shot reference
-fill, expected bit-exact; the compound vs the in-order per-angle
-reference sum, corr-gated - the candidate's fast-math __sincosf and fp32
-reorder put it at ~4e-3 max rel err, corr ~1.0). kf_parity never affects
-the --check-ref exit status.
-
-Parity: --save-ref writes the frame's baseband channel data and the final
-dB image as .npz; --check-ref recomputes them and prints max rel err +
-pearson corr vs the saved reference (exit 1 if any corr < 0.9999). The
-.npz keys are "joined" and "image"; existing references stay valid:
-"joined" is still produced by the reference decode chain (bit-stable),
-and "image" now goes through the live das candidate, which correlates
-~0.99999998 with references minted by the retired full-precision
-compound - far inside the gate. Everything is seeded and in-order
-accumulated.
-
-Usage:
-  python3 python/tools/nvus_kernel_bench.py --json --save-ref /path/ref.npz
-  python3 python/tools/nvus_kernel_bench.py --check-ref /path/ref.npz
+Compare the fused live kernels with decode → demodulate → FIR31 and per-angle
+DAS references. --save-ref/--check-ref compare deterministic samples and pixels.
+The reference_frame timing measures the deliberately unfused reference; fps
+reports CUDA graph replay, not live acquisition or screen refresh.
 """
 
 import argparse
@@ -61,7 +23,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..")))
 ONSET = 183  # mirrors the live rig's detected transmit onset
 N_ANGLES = 32  # live default: 32-angle full-aperture compound
 ANGLE_MAX_DEG = 7.75  # live default steering half-angle
-ROW_MARGIN = 64  # spare rows past onset + n_keep, as live captures have
 SEED = 20260717
 CORR_GATE = 0.9999
 
@@ -96,12 +57,6 @@ class ReferenceKernels:
         self._decode.compile()
         self._fir = cp.RawKernel(self._app.FIR31_KERNEL, "fir31_complex")
         self._fir.compile()
-        self._shot = cp.RawKernel(
-            self._app.DECODE_FIR31_KERNEL
-            .replace("FUSED_TILE_PLACEHOLDER", str(self._app.FUSED_TILE))
-            .replace("FUSED_CBLK_PLACEHOLDER", str(self._app.FUSED_CBLK)),
-            "decode_fir31_shot")
-        self._shot.compile()
         self._das = cp.RawKernel(self._app.DAS_OFFSET_KERNEL, "das_pw_offset")
         self._das.compile()
         self._iq = cp.empty((n, self._app.recon.N_CH), cp.complex64)
@@ -109,6 +64,11 @@ class ReferenceKernels:
         self._fir_grid = ((n + 15) // 16, (self._app.recon.N_CH + 15) // 16)
         self._n, self._nch = np.int32(n), np.int32(self._app.recon.N_CH)
         self._angle_args = {}
+        sample_offset, phase_offset = app.recon.timing_offsets(plan, centered_fir=True)
+        self._das_consts = (
+            np.int32(n), np.int32(plan.el_x.size), np.int32(plan.nx), np.int32(plan.nz),
+            np.float32(app.recon.FS), np.float32(plan.fd), np.float32(1 / plan.c),
+            sample_offset, phase_offset, np.float32(1 / (2 * plan.f_number)))
 
     def baseband(self, raw, onset):
         """decode_baseband: fused decode + DC + demod into the reused IQ buffer."""
@@ -126,13 +86,8 @@ class ReferenceKernels:
                    np.int32(col_off)))
 
     def shot_into(self, raw, onset, channel_slab, col_off):
-        """decode_fir31_shot: the per-shot form the live frame kernel is
-        derived from. Bit-identical output, one launch per shot."""
-        p = self._beamformer
-        b, rows_avail = p._prep_raw(raw)
-        self._shot(p._fused_grid, (self._app.FUSED_BLOCK,),
-                   (b, p._dc, p._demod1d, p._taps, channel_slab,
-                    self._n, np.int32(onset), rows_avail, np.int32(col_off)))
+        """Reference q = FIR31((unpack(raw) - DC) exp(-jωt))."""
+        self.fir31(self.baseband(raw, onset), channel_slab, col_off)
 
     def beamform(self, iq, angle):
         """One-angle DAS (das_pw_offset): the corr-gated reference for the
@@ -148,13 +103,17 @@ class ReferenceKernels:
         out = cp.empty((plan.nz, plan.nx), dtype=cp.complex64)
         self._das(plan.grid, plan.block,
                   (iq, plan.el_x, plan.px_x, plan.px_z, out)
-                  + p._das_consts + (p._el_ds,) + args)
+                  + self._das_consts + (p._el_ds,) + args)
         return out
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="Beamformer kernel benchmark + parity reference (synthetic data only).")
+    parser.add_argument("--depth-mm", type=float, default=40,
+                        help="Image depth (default: commissioned 40 mm geometry).")
+    parser.add_argument("--capture-samples", type=int, default=3236,
+                        help="Raw samples per shot (default: commissioned 3236).")
     parser.add_argument("--reps", type=int, default=30,
                         help="Timed repetitions per stage after warmup (default 30).")
     parser.add_argument("--json", action="store_true",
@@ -174,7 +133,10 @@ def main():
     import cupy as cp
     recon = app.recon
 
-    plan = recon.make_plan(depth=0.095, rx_half="both")
+    if args.depth_mm <= 0 or args.capture_samples <= ONSET or args.reps <= 0:
+        parser.error("positive depth/reps and capture-samples beyond onset required")
+    plan = recon.make_plan(depth=args.depth_mm * 1e-3, rx_half="both",
+                           minimum_iq_samples=args.capture_samples - ONSET)
     beamformer = app.Beamformer(plan)
     ref = ReferenceKernels(app, beamformer)
     angles = [math.radians(a)
@@ -182,7 +144,7 @@ def main():
 
     # seeded synthetic raw shots, uploaded once (live raws are already GPU ring
     # pages, so H2D copies must not pollute the timings)
-    rows = ONSET + plan.n_keep + ROW_MARGIN
+    rows = args.capture_samples
     rng = np.random.default_rng(SEED)
     raw_shots = [cp.asarray(rng.integers(0, 256, size=rows * 96, dtype=np.uint8))
                  for _ in range(2 * N_ANGLES)]
@@ -313,12 +275,12 @@ def main():
     beamformer.baseband_frame(len(raw_shots), ONSET, live_channel_data, N_ANGLES)
     live_cd = cp.asnumpy(live_channel_data)
     live_img = cp.asnumpy(beamformer.compound_image(channel_data, angles))
-    kf_parity = {}
+    kernel_parity = {}
     for name, cur, base in (("baseband_frame", live_cd, reference_cd),
                             ("beamform_all", live_img, reference_img)):
         p = rel_and_corr(cur, base)
         p["meets_bench_gate"] = bool(p["pearson_corr"] >= CORR_GATE)
-        kf_parity[name] = p
+        kernel_parity[name] = p
 
     # deterministic parity state: fixed raws + fixed norm_ref, freshly recomputed
     img_db = frame()
@@ -331,12 +293,13 @@ def main():
                  "onset": ONSET, "seed": SEED},
         "reps": args.reps,
         "stage_ms": {k: round(v, 4) for k, v in stage_ms.items()},
-        "frame_ms": round(frame_ms, 4),
-        "fps": round(1000.0 / frame_ms, 2),
-        "kf_parity": kf_parity,
+        "reference_frame_ms": round(frame_ms, 4),
+        "frame_ms": round(stage_ms["reconstruction_graph"], 4),
+        "fps": round(1000.0 / stage_ms["reconstruction_graph"], 2),
+        "kernel_parity": kernel_parity,
     }
 
-    status = 0
+    status = int(any(not p["meets_bench_gate"] for p in kernel_parity.values()))
     if args.save_ref:
         np.savez(args.save_ref, joined=channel_data_ref_layout(), image=cp.asnumpy(img_db))
         result["saved_ref"] = os.path.abspath(args.save_ref)
@@ -359,10 +322,10 @@ def main():
         for k, v in result["stage_ms"].items():
             print(f"{k:>20}: {v:8.4f} ms")
         print(f"{'frame':>20}: {result['frame_ms']:8.4f} ms  ({result['fps']:.2f} fps)")
-        for name, p in result["kf_parity"].items():
+        for name, p in result["kernel_parity"].items():
             gate = ("meets bench gate" if p["meets_bench_gate"]
                     else f"BELOW bench gate ({CORR_GATE})")
-            print(f"kf parity {name}: max_rel_err={p['max_rel_err']:.3e} "
+            print(f"kernel parity {name}: max_rel_err={p['max_rel_err']:.3e} "
                   f"pearson_corr={p['pearson_corr']:.7f}  {gate}")
         if args.check_ref:
             for name, p in result["parity"].items():

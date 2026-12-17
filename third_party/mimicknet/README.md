@@ -39,8 +39,12 @@ toggle enhancement on/off. Inference consumes completed images, outside the
 per-shot receive path. Enhanced grayscale is for display, not acoustic measurement.
 
 Missing or incompatible engines fail before hardware initialization. Setup
-preserves existing assets on failure. After changing GPU or TensorRT, select a
-new engine path in the mounted project and use it for both setup and imaging:
+automatically rebuilds a validated engine after a GPU or TensorRT change, including
+engines from older deployments. It validates the replacement on the GPU before
+replacing the assets at the same path. No backup is kept. If downloading, building
+or inference fails, the existing assets stay in place. Invalid checksums or missing assets still fail
+without replacement. To keep a separate engine, select a new path in the mounted
+project and use it for both setup and imaging:
 
 ```bash
 export MIMICKNET_ENGINE_PATH="$PWD/.runtime/mimicknet-new.engine"
@@ -57,15 +61,13 @@ From the project folder on the host; no hardware is opened:
 docker exec -w "$PWD" nvus /opt/nvus-env/bin/python \
   tests/mimicknet.py .runtime/mimicknet.engine
 
-for rollout in 1 32; do
-  docker exec -w "$PWD" -e NVUS_USE_INSTALLED=1 nvus \
-    /opt/nvus-env/bin/python -m nvus._pw4cm --simulate --process --mimicknet \
-    --frame-limit 12 --rollout-length "$rollout" --no-display
-done
+docker exec -w "$PWD" -e NVUS_USE_INSTALLED=1 nvus \
+  /opt/nvus-env/bin/python -m nvus._pw4cm --simulate --process --mimicknet \
+  --frame-limit 12 --no-display
 ```
 
 The first check compares GPU output against an ONNX reference and checks asset
-reuse and mismatch rejection. Substitute your engine path if overridden above.
+reuse, legacy engine rebuilds, failed rebuild preservation and checksum rejection. Substitute your engine path if overridden above.
 Each run must finish with 12 frames, 768 physical acquisitions and clean shutdown.
 This checks GPU reconstruction and enhancement, not live hardware performance.
 

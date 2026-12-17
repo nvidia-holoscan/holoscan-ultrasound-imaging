@@ -223,8 +223,8 @@ class Bus:
         self._tx_hs_half_period_cycles = (tx_spi_prescaler & 0xFFFF) + 1
         self._tx_hs_cfg_written = False
         self._spi = hololink.get_spi(RX_SPI_BUS, 0)
-        self._tx_spi = hololink.get_spi(TX_SPI_BUS, 0, prescaler=tx_spi_prescaler)
-        self._tx_spi_dual = hololink.get_spi(TX_SPI_BUS, 0, prescaler=tx_spi_prescaler, width=2)
+        self._tx_spi = hololink.get_spi(TX_SPI_BUS, 0, tx_spi_prescaler)
+        self._tx_spi_dual = hololink.get_spi(TX_SPI_BUS, 0, tx_spi_prescaler, width=2)
 
     def write32(self, address, value):
         logging.debug("write %#010x <= %#010x", address, value)
@@ -332,10 +332,11 @@ class Bus:
             raise RuntimeError("Refusing TX read with broadcast target")
         logging.debug("tx-read %s reg=%#x", target, reg)
         if self._tx_spi_path == TX_SPI_PATH_TX_HS:
-            self._tx_hs_write(target, TX_READ_ENABLE_REG, TX_READ_ENABLE_READ)
-            value = self._tx_hs_read(target, reg)
-            self._tx_hs_write(target, TX_READ_ENABLE_REG, TX_READ_ENABLE_WRITE)
-            return value
+            try:
+                self._tx_hs_write(target, TX_READ_ENABLE_REG, TX_READ_ENABLE_READ)
+                return self._tx_hs_read(target, reg)
+            finally:
+                self._tx_hs_write(target, TX_READ_ENABLE_REG, TX_READ_ENABLE_WRITE)
         self.set_control(tx=target)
         self._tx_write_raw(TX_READ_ENABLE_REG, TX_READ_ENABLE_READ)
         value = self._tx_read_raw(reg)
@@ -391,10 +392,7 @@ class Bus:
         command = (TX_HS_SPI_CTRL_START |
                    (TX_HS_SPI_CTRL_OP_WRITE << 1) |
                    (mask << 4))
-        self.write32(TX_HS_SPI_CTRL, command)
-        self._tx_hs_wait_done()
-        self.write32(TX_HS_SPI_CTRL, 0)
-        self._pause()
+        self._tx_hs_command(command)
 
     def _tx_hs_read(self, target, reg):
         read_target = self._tx_hs_read_target(target)
@@ -407,12 +405,17 @@ class Bus:
         command = (TX_HS_SPI_CTRL_START |
                    (TX_HS_SPI_CTRL_OP_READ << 1) |
                    (read_target << 8))
-        self.write32(TX_HS_SPI_CTRL, command)
-        self._tx_hs_wait_done()
-        value = self.read32(TX_HS_SPI_READ_DATA)
-        self.write32(TX_HS_SPI_CTRL, 0)
-        self._pause()
-        return value
+        return self._tx_hs_command(command, read=True)
+
+    def _tx_hs_command(self, command, *, read=False):
+        try:
+            self.write32(TX_HS_SPI_CTRL, command)
+            self._tx_hs_wait_done()
+            if read:
+                return self.read32(TX_HS_SPI_READ_DATA)
+        finally:
+            self.write32(TX_HS_SPI_CTRL, 0)
+            self._pause()
 
     def _tx_hs_configure(self):
         if self._tx_hs_cfg_written:

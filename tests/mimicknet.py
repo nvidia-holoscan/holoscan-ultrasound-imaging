@@ -5,15 +5,78 @@
 import argparse
 import hashlib
 import json
+import shutil
 from pathlib import Path
+import ssl
 from tempfile import TemporaryDirectory
 
 import cupy as cp
 import numpy as np
 from onnx.reference import ReferenceEvaluator
 
-from nvus.mimicknet import DISPLAY_GAIN_DB, MimickNet
+from nvus.mimicknet import DISPLAY_GAIN_DB, EngineCompatibilityError, MimickNet
 from nvus import mimicknet_setup as setup
+
+
+class Response:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        return False
+
+    def read(self, size=-1):
+        return self.payload if size is None or size < 0 else self.payload[:size]
+
+
+def download():
+    writes, sizes, calls = [], [], []
+    urlopen, write_bytes = setup.urlopen, Path.write_bytes
+
+    class Served(Response):
+        def read(self, size=-1):
+            sizes.append(size)
+            return super().read(size)
+
+    def record(path, data):
+        writes.append(path.suffix)
+        return write_bytes(path, data)
+
+    def attempt(payload, expected):
+        def serve(*arguments, **options):
+            calls.append(options)
+            return Served(payload)
+
+        setup.urlopen = serve
+        with TemporaryDirectory() as directory:
+            try:
+                setup.prepare(Path(directory) / 'mimicknet.engine')
+            except ValueError as error:
+                assert expected in str(error), str(error)
+            else:
+                raise AssertionError(f'Accepted a download that should fail: {expected}')
+
+    Path.write_bytes = record
+    try:
+        attempt(b'not the pinned model', 'checksum mismatch')
+        assert '.h5' not in writes, 'Wrote unverified weights to disk'
+        print('PASS: wrong-checksum download rejected before any weights reach disk')
+        oversize = bytes(4 << 20)
+        sizes.clear()
+        attempt(oversize, 'exceed')
+        assert sizes and all(s is not None and 0 <= s < len(oversize) for s in sizes), sizes
+        assert '.h5' not in writes, 'Wrote an oversize download to disk'
+        print('PASS: oversize download rejected from a bounded read')
+        context = calls[0].get('context')
+        assert isinstance(context, ssl.SSLContext), 'Download did not pass an explicit TLS context'
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+        print('PASS: download uses a certificate- and hostname-verifying TLS 1.2+ context')
+    finally:
+        setup.urlopen, Path.write_bytes = urlopen, write_bytes
 
 
 def parity(engine):
@@ -57,19 +120,55 @@ def assets(engine):
     assert before == [(p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths]
     with TemporaryDirectory() as directory:
         target = Path(directory) / 'mimicknet.engine'
-        target.symlink_to(engine.resolve())
+        for path in paths:
+            shutil.copy2(path, target.with_suffix(path.suffix))
         original = json.loads(engine.with_suffix('.json').read_text())
         for key in ('gpu', 'tensorrt'):
             changed = dict(original, build=dict(original['build'], **{key: 'incompatible'}))
             sidecar = target.with_suffix('.json')
             sidecar.write_text(json.dumps(changed))
             try:
-                setup.prepare(target)
-            except RuntimeError as error:
-                assert 'Existing assets preserved' in str(error) and 'incompatible' in str(error)
+                MimickNet(target)
+            except EngineCompatibilityError as error:
+                assert 'incompatible' in str(error)
             else:
                 raise AssertionError(f'Accepted incompatible {key}')
             assert json.loads(sidecar.read_text()) == changed
+        # Old deployments used capitalized keys and shipped only engine + JSON.
+        legacy = dict(original, build={'TensorRT': '11.1.0.106', 'GPU': 'NVIDIA GB10'})
+        sidecar.write_text(json.dumps(legacy))
+        target.with_suffix('.h5').unlink()
+        target.with_suffix('.onnx').unlink()
+        old_assets = {path.name: path.read_bytes() for path in (target, sidecar)}
+        download = setup.urlopen
+        setup.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError('download unavailable'))
+        try:
+            try:
+                setup.prepare(target)
+            except OSError as error:
+                assert 'download unavailable' in str(error)
+            else:
+                raise AssertionError('Ignored a failed rebuild')
+        finally:
+            setup.urlopen = download
+        assert all((target.parent / name).read_bytes() == data
+                   for name, data in old_assets.items())
+        # Use pinned local weights so the rebuild check needs no network.
+        setup.urlopen = lambda *a, **k: engine.with_suffix('.h5').open('rb')
+        try:
+            setup.prepare(target)
+        finally:
+            setup.urlopen = download
+        parity(target)
+        changed = dict(original, engine_sha256='corrupt')
+        sidecar.write_text(json.dumps(changed))
+        try:
+            setup.prepare(target)
+        except RuntimeError as error:
+            assert 'Existing assets preserved' in str(error)
+        else:
+            raise AssertionError('Rebuilt assets with a corrupt checksum')
+        assert json.loads(sidecar.read_text()) == changed
         weights = Path(directory) / 'bad.h5'
         weights.write_bytes(b'not the pinned model')
         try:
@@ -78,12 +177,13 @@ def assets(engine):
             assert 'checksum mismatch' in str(error)
         else:
             raise AssertionError('Accepted corrupt weights')
-    print('PASS: offline reuse, GPU/TensorRT mismatch preservation and corrupt-weight rejection')
+    print('PASS: offline reuse, legacy engine rebuild, failed rebuild preservation and corrupt-asset rejection')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('engine', type=Path)
     args = parser.parse_args()
+    download()
     parity(args.engine)
     assets(args.engine)

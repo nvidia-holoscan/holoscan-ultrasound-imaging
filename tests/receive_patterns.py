@@ -237,6 +237,110 @@ def diagnostic_reads():
         hardware.connect = original
 
 
+def raw_receiver_lifecycle(directory):
+    """Drive the bounded capture path through a simulated raw receiver, without devices."""
+    from threading import Event
+    from nvus import capture
+    data = packed_pattern("dc")
+    for outcome in ("complete", "timeout", "dropped", "overwritten", "monitor", "start", "teardown"):
+        path = directory / outcome
+        path.mkdir()
+        calls = []
+        closed = Event()
+
+        class Receiver:
+            def __init__(self, *args):
+                self.index = 0
+                self.failed = False
+
+            def start(self):
+                return outcome != "start"
+
+            def blocking_monitor(self):
+                if outcome == "monitor":
+                    raise RuntimeError("injected monitor failure")
+                assert closed.wait(3), "Capture did not close the receiver"
+                self.failed = outcome == "teardown"
+
+            def close(self):
+                calls.append("close")
+                closed.set()
+
+            def receive_path_failed(self):
+                return self.failed
+
+            def get_next_frame(self, timeout):
+                if outcome == "timeout":
+                    return False, {}
+                self.index += 1
+                return True, dict(frame_memory=1, frame_number=self.index - 1,
+                                  received_frame_number=self.index, dropped=int(outcome == "dropped"),
+                                  bytes_written=len(data), page_number=self.index,
+                                  metadata_psn=0x100002, completion_psn=3 if outcome == "overwritten" else 2)
+
+            def get_qp_number(self): return 1
+            def get_rkey(self): return 1
+            def external_frame_memory(self): return 1
+
+        fake_cuda = SimpleNamespace(CUresult=SimpleNamespace(CUDA_SUCCESS=0),
+                                    cuCtxSetCurrent=lambda context: (0,))
+        fake_cupy = SimpleNamespace(
+            uint8=np.uint8, cuda=SimpleNamespace(UnownedMemory=lambda *args: None,
+                                                MemoryPointer=lambda *args: None),
+            ndarray=lambda *args, **kwargs: SimpleNamespace(get=lambda: np.frombuffer(data, dtype=np.uint8)))
+        fake_hololink = SimpleNamespace(ReceiverMemoryDescriptor=lambda *args: object(),
+                                       RoceReceiver=Receiver)
+        channel = SimpleNamespace(configure_socket=lambda fd: None, authenticate=lambda *args: None,
+                                  configure_roce=lambda *args: calls.append("configure"),
+                                  unconfigure=lambda: calls.append("unconfigure"))
+        frontend = SimpleNamespace(
+            _bus=SimpleNamespace(write32=lambda address, value: calls.append((address, value))),
+            program_capture=lambda *args: None, clear_assembler=lambda: None,
+            start_capture=lambda: calls.append("capture"), pulse_sync_start=lambda: None,
+            aligners_locked=lambda: True)
+        args = SimpleNamespace(records=16, count=2, ibv_name="unused", ip="192.0.2.1",
+                               output=path, pattern="dc", timeout=.51 if outcome == "timeout" else 2)
+        manifest = dict(frame_bytes=len(data), pages=4096, queue_size=4, frames=[])
+        with ExitStack() as restore:
+            modules = {"cupy": fake_cupy, "hololink": fake_hololink,
+                       "cuda": SimpleNamespace(bindings=SimpleNamespace(driver=fake_cuda)),
+                       "cuda.bindings": SimpleNamespace(driver=fake_cuda),
+                       "cuda.bindings.driver": fake_cuda,
+                       "nvus.host": SimpleNamespace(retain_cuda_context=lambda: (0, 0))}
+            import nvus
+            if hasattr(nvus, "host"):
+                restore.callback(setattr, nvus, "host", nvus.host)
+            else:
+                restore.callback(delattr, nvus, "host")
+            nvus.host = modules["nvus.host"]
+            for name, fake in modules.items():
+                if name in sys.modules:
+                    restore.callback(sys.modules.__setitem__, name, sys.modules[name])
+                else:
+                    restore.callback(sys.modules.pop, name, None)
+                sys.modules[name] = fake
+            try:
+                capture.receive(args, channel, frontend, 0, manifest)
+                assert outcome == "complete"
+                assert len(manifest["frames"]) == 2
+                assert all((path / entry["file"]).read_bytes() == data for entry in manifest["frames"])
+            except (RuntimeError, TimeoutError) as error:
+                expected = {"timeout": "timed out", "dropped": "dropped frames",
+                            "overwritten": "overwritten", "monitor": "cleanup unproven",
+                            "start": "start failed", "teardown": "cleanup unproven"}
+                assert outcome in expected and expected[outcome] in str(error), (outcome, error)
+                if outcome == "teardown":
+                    assert len(manifest["frames"]) == args.count
+                    assert "teardown failed" in str(error.__cause__)
+            finally:
+                assert bool(capture._QUARANTINED_RECEIVERS) == (outcome in ("monitor", "start", "teardown"))
+                capture._QUARANTINED_RECEIVERS.clear()
+        if outcome != "start":
+            assert calls[-4:] == [(fpga.CAPTURE_CTRL, fpga.CAPTURE_CMD_ABORT),
+                                  (fpga.SYNC_CTRL + fpga.SYNC_CFG, 0), "unconfigure", "close"]
+    print("PASS: raw receive count/deadline, dropped/overwritten RF and cleanup failures; no hardware")
+
+
 def main():
     for arguments in (("capture",), ("capture", "test-pattern"),
                       ("capture", "test-pattern", "dc", "--help")):
@@ -246,6 +350,7 @@ def main():
     with TemporaryDirectory() as directory:
         inspect_examples(Path(directory))
         failed_capture(Path(directory) / "failed")
+        raw_receiver_lifecycle(Path(directory))
     trace_restoration()
     diagnostic_reads()
     from nvus import cli as module

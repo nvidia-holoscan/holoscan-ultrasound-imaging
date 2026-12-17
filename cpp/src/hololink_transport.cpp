@@ -1,19 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "nvus/hololink_transport.hpp"
+#include "nvus/host_tx.hpp"
+#include "nvus/deferred_rf_fence.hpp"
+#include "nvus/host_receiver.hpp"
+#include "nvus/perf.hpp"
 #include "nvus/cuda_buffer.hpp"
-#include "nvus/thread_affinity.hpp"
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cuda.h>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <hololink/core/data_channel.hpp>
 #include <hololink/core/metadata.hpp>
 #include <hololink/core/networking.hpp>
 #include <hololink/operators/roce_receiver/roce_receiver.hpp>
-#include <hololink/operators/roce_transmitter/roce_transmitter.hpp>
 #include <limits>
 #include <map>
 #include <set>
@@ -44,13 +46,12 @@ struct Context {
   ~Context() { cuDevicePrimaryCtxRelease(device); }
   void current() { check(cuCtxSetCurrent(context)); }
 };
-// The deployed SDK does not release RDMA resources when blocking_monitor
-// throws. A failed receiver therefore retains its registered allocation until
-// process exit.
+// Keep DMA memory until process exit if either the NIC or GPU may still use it.
 std::atomic_bool receiver_process_faulted{false};
 struct QuarantinedReceiver {
-  std::unique_ptr<hololink::operators::RoceReceiver> receiver;
+  std::unique_ptr<PollingHostReceiver> receiver;
   std::unique_ptr<hololink::ReceiverMemoryDescriptor> ring;
+  std::unique_ptr<CudaBufferPool> pool;
   std::shared_ptr<Context> context;
 };
 class HololinkTransport final : public HsbTransport {
@@ -61,17 +62,16 @@ class HololinkTransport final : public HsbTransport {
   std::shared_ptr<hololink::Hololink> control_;
   std::shared_ptr<Context> context_;
   std::unique_ptr<hololink::ReceiverMemoryDescriptor> ring_;
-  std::unique_ptr<hololink::operators::RoceReceiver> receiver_;
-  std::unique_ptr<hololink::operators::RoceTransmitter> sender_;
-  std::thread monitor_;
+  std::unique_ptr<PollingHostReceiver> receiver_;
+  std::unique_ptr<HostTxSender> host_sender_;
   std::atomic_bool cancelled_{false};
-  std::atomic_bool monitor_clean_{false};
+  bool receiver_closed_ = false;
   CUstream copy_stream_ = nullptr;
-  bool flush_gpudirect_ = false;
+  std::unique_ptr<CudaBufferPool> rf_pool_;
+  uint32_t pending_copies_ = 0;
+  DeferredRfFence deferred_rf_fence_;
   int socket_ = -1;
   size_t frame_bytes_ = 0;
-  std::exception_ptr monitor_error_;
-  std::mutex monitor_mutex_;
   std::vector<ProgramWord> expected_words_;
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> undo_words_;
   std::map<std::pair<uint32_t, uint32_t>, uint32_t> undo_registers_;
@@ -253,6 +253,10 @@ public:
          "NIC and board configuration identity required");
     need(config_.rx_pages >= 2 && config_.rx_pages <= 1024,
          "RX ring must contain 2..1024 pages");
+    need(config_.rf_copy_batch >= 1 && config_.rf_copy_batch <= 64 &&
+             (config_.rf_copy_batch == 1 ||
+              (config_.rf_pool_slots && config_.rf_copy_batch + 2 < config_.rx_pages)),
+         "Batched RF fences require a snapshot pool and room for two TX lookahead pages");
     need(std::isfinite(config_.rx_arm_delay_s) && config_.rx_arm_delay_s >= 0. &&
              config_.rx_arm_delay_s <= 30.,
          "RX arm delay must be finite and inside 0..30 seconds");
@@ -458,52 +462,49 @@ public:
     context_ = std::make_shared<Context>(config_.gpu_ordinal);
     context_->current();
     check(cuStreamCreate(&copy_stream_, CU_STREAM_NON_BLOCKING));
+    if (config_.rf_pool_slots)
+      rf_pool_ = std::make_unique<CudaBufferPool>(
+          frame_bytes_, config_.gpu_ordinal, config_.rf_pool_slots);
     auto metadata_offset = (frame_bytes_ + 127) / 128 * 128;
     auto page_size = metadata_offset + 128;
-    auto allocation = (page_size * config_.rx_pages + 4095) / 4096 * 4096;
+    int integrated = 0;
+    check(cuDeviceGetAttribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                               context_->device));
+    // A discrete GPU exposes its ring to the NIC through the BAR1 aperture,
+    // which is 256 MiB on some boards and shared with other mappings.
+    const uint32_t pages = integrated ? config_.rx_pages : std::min<uint32_t>(
+        config_.rx_pages, uint32_t((size_t(128) << 20) / page_size));
+    need(pages >= 2 && config_.rf_copy_batch + 2 < pages,
+         "RX ring that fits the discrete GPU aperture is too short");
+    auto allocation = (page_size * pages + 4095) / 4096 * 4096;
     ring_ = std::make_unique<hololink::ReceiverMemoryDescriptor>(
         context_->context, allocation);
-    if (!ring_->get_host_ptr()) {
-      int ordering, options;
-      check(cuDeviceGetAttribute(
-          &ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
-          context_->device));
-      if (ordering < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER) {
-        check(cuDeviceGetAttribute(
-            &options, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS,
-            context_->device));
-        need(options & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST,
-             "GPU RDMA writes require an unsupported visibility fence");
-        flush_gpudirect_ = true;
-      }
-    }
     socket_ = ::socket(AF_INET, SOCK_DGRAM, 0);
     need(socket_ >= 0, "RX socket creation failed");
-    channel_->configure_socket(socket_);
-    receiver_ = std::make_unique<hololink::operators::RoceReceiver>(
-        config_.ibv_name.c_str(), config_.ibv_port, ring_->get(), allocation,
-        frame_bytes_, page_size, config_.rx_pages, metadata_offset,
-        channel_->peer_ip().c_str(), config_.rx_pages, ring_->get_host_ptr());
-    need(receiver_->start(), "Native RoCE receiver start failed");
-    monitor_ = std::thread([this] {
-      try {
-        pin_thread_from_environment("NVUS_RECEIVE_CPU");
-        context_->current();
-        receiver_->blocking_monitor();
-        monitor_clean_ = true;
-      } catch (...) {
-        std::lock_guard<std::mutex> lock(monitor_mutex_);
-        receiver_process_faulted = true;
-        monitor_error_ = std::current_exception();
+    // Close the descriptor if a later step throws; stop() owns it once startup succeeds.
+    struct SocketRollback {
+      int &fd;
+      bool committed = false;
+      ~SocketRollback() {
+        if (!committed && fd >= 0) {
+          ::close(fd);
+          fd = -1;
+        }
       }
-    });
+    } socket_rollback{socket_};
+    channel_->configure_socket(socket_);
+    receiver_ = std::make_unique<PollingHostReceiver>(
+        config_.ibv_name.c_str(), config_.ibv_port, ring_->get(), allocation,
+        frame_bytes_, page_size, pages, metadata_offset,
+        channel_->peer_ip().c_str(), pages, ring_->get_host_ptr());
+    receiver_closed_ = false;
+    receiver_->start_polling();
     channel_->authenticate(receiver_->get_qp_number(), receiver_->get_rkey());
     channel_->configure_roce(receiver_->external_frame_memory(), frame_bytes_,
-                             page_size, config_.rx_pages, 4791);
-    sender_ = std::make_unique<hololink::operators::RoceTransmitter>(
-        config_.ibv_name, config_.ibv_port, 4096, 2, channel_->peer_ip(),
-        config_.tx_qp);
-    sender_->start(); // No initial event update or trigger here.
+                             page_size, pages, 4791);
+    host_sender_ = std::make_unique<HostTxSender>(
+        config_.ibv_name, config_.ibv_port, channel_->peer_ip(), config_.tx_qp);
+    // No initial event update or trigger here.
     if (config_.rx_arm_delay_s > 0.) {
       std::fprintf(stderr, "receiver_arm_delay_s=%.6f\n",
                    config_.rx_arm_delay_s);
@@ -512,19 +513,16 @@ public:
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       need(!cancelled_, "Receiver arm delay cancelled");
     }
+    socket_rollback.committed = true;
   }
   void send_update(const std::vector<uint8_t> &packet) override {
     need(!receiver_process_faulted,
          "A prior receiver failure requires process restart");
     need(!cancelled_, "Transport cancelled");
-    context_->current();
-    sender_->queue_host_buffer(packet.data(), packet.size());
+    host_sender_->send(packet);
   }
   bool flush_update(Clock::time_point deadline) override {
-    while (!cancelled_ && Clock::now() < deadline)
-      if (sender_->flush(std::chrono::milliseconds(1)))
-        return true;
-    return false;
+    return host_sender_->flush(deadline, cancelled_);
   }
   void trigger() override {
     need(!receiver_process_faulted,
@@ -534,35 +532,30 @@ public:
     write(sync, 0);
   }
   HsbFrame receive(Clock::time_point deadline) override {
+    if (deferred_rf_fence_.pending()) {
+      perf::Span fence("acquire.rf_deferred_fence");
+      deferred_rf_fence_.wait();
+    }
+    perf::Span receive_wait("acquire.receive_wait");
     auto stage = timing_.now();
     context_->current();
     hololink::operators::RoceReceiverMetadata meta;
     bool received = false;
     while (!cancelled_ && Clock::now() < deadline) {
-      {
-        std::lock_guard<std::mutex> lock(monitor_mutex_);
-        if (monitor_error_)
-          std::rethrow_exception(monitor_error_);
-      }
-      if (receiver_->get_next_frame(5, meta)) {
+      need(!receiver_->receive_path_failed(), "Native RoCE receive path failed");
+      if (receiver_->next(deadline, cancelled_, meta)) {
         received = true;
         break;
       }
     }
     need(received, "Native receive cancelled or deadline exceeded");
-    if (flush_gpudirect_) {
-      check(cuFlushGPUDirectRDMAWrites(
-          CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-          CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER));
-      std::array<uint8_t, hololink::METADATA_SIZE> metadata;
-      check(cuMemcpyDtoH(metadata.data(), meta.metadata_memory, metadata.size()));
-      meta.frame_metadata = hololink::Hololink::deserialize_metadata(
-          metadata.data(), metadata.size());
-    }
+    receive_wait.stop();
     timing_.add(0, stage);
     stage = timing_.now();
+    perf::Span snapshot("acquire.rf_snapshot", meta.frame_number);
     HsbFrame result;
-    result.buffer = copy_cuda_buffer(
+    result.buffer = rf_pool_ ? rf_pool_->copy(
+        meta.frame_memory, reinterpret_cast<uintptr_t>(copy_stream_)) : copy_cuda_buffer(
         meta.frame_memory, frame_bytes_, config_.gpu_ordinal,
         reinterpret_cast<uintptr_t>(copy_stream_));
     result.frame_number = meta.frame_number;
@@ -571,8 +564,22 @@ public:
     result.metadata_psn = meta.frame_metadata.psn;
     result.completion_psn = meta.imm_data >> 12;
     result.dropped = meta.dropped;
-    // The borrowed DMA page is safe only until another event can reuse it.
-    result.buffer.wait_ready();
+    // Copies share one ordered stream. Fence the last copy at least every
+    // batch shots: all earlier DMA reads then finish before the cyclic ring
+    // can wrap, including the backend's two already-submitted TX updates.
+    // Consumers also wait on each snapshot's producer fence. stop() drains
+    // this stream before releasing the receive ring, including partial batches.
+    if (++pending_copies_ == config_.rf_copy_batch) {
+      if ((config_.rf_copy_batch > 1)) {
+        // Wait at the next receive entry, after at most two additional TX
+        // submissions, before reading/copying another receive-ring page.
+        deferred_rf_fence_.defer(result.buffer);
+      } else {
+        perf::Span fence("acquire.rf_batch_fence", meta.frame_number);
+        result.buffer.wait_ready();
+      }
+      pending_copies_ = 0;
+    }
     timing_.add(1, stage);
     return result;
   }
@@ -602,9 +609,14 @@ public:
       if (channel_)
         attempt([&] { channel_->unconfigure(); });
     }
-    if (sender_)
-      attempt([&] { sender_->stop(); });
-    sender_.reset();
+    if (host_sender_) {
+      attempt([&] { host_sender_->stop(); });
+      attempt([&] { need(!host_sender_->failed(), "Host TX asynchronous or completion failure"); });
+      std::fprintf(stderr, "host_tx submitted=%llu completed=%llu\n",
+          static_cast<unsigned long long>(host_sender_->submitted()),
+          static_cast<unsigned long long>(host_sender_->completed()));
+      host_sender_.reset();
+    }
     if (control_ && disabled)
       attempt([&] {
         auto deadline = Clock::now() + std::chrono::milliseconds(250);
@@ -616,19 +628,32 @@ public:
         restore_tx();
       });
     if (receiver_)
-      attempt([&] { receiver_->close(); });
-    if (monitor_.joinable())
-      monitor_.join();
-    if (receiver_ && !monitor_clean_) {
+      attempt([&] {
+        context_->current();
+        receiver_->close_polling();
+        receiver_closed_ = true;
+        need(!receiver_->receive_path_failed(), "Direct receiver reported a receive fault");
+        std::fprintf(stderr, "direct_receive completions=%llu cleanup=ok\n",
+                     static_cast<unsigned long long>(receiver_->completions()));
+        std::fprintf(stderr, "host_metadata copies=%llu verified=%llu\n",
+                     static_cast<unsigned long long>(receiver_->copies),
+                     static_cast<unsigned long long>(receiver_->verified));
+      });
+    bool drained = !copy_stream_;
+    if (copy_stream_) {
+      attempt([&] {
+        context_->current();
+        check(cuStreamSynchronize(copy_stream_));
+        deferred_rf_fence_.wait();
+        drained = true;
+      });
+      attempt([&] { check(cuStreamDestroy(copy_stream_)); });
+      copy_stream_ = nullptr;
+    }
+    if (!drained || (receiver_ && !receiver_closed_)) {
       receiver_process_faulted = true;
-      // Intentional process-lifetime quarantine: freeing a still-registered DMA
-      // allocation would be unsafe. The SDK exposes no exception cleanup API.
       (void)new QuarantinedReceiver{std::move(receiver_), std::move(ring_),
-                                    context_};
-      if (!error)
-        error = std::make_exception_ptr(
-            std::runtime_error("Receiver cleanup unproven; RDMA allocation "
-                               "quarantined; restart process"));
+                                    std::move(rf_pool_), context_};
     }
     receiver_.reset();
     if (socket_ >= 0) {
@@ -637,12 +662,8 @@ public:
     }
     if (context_) {
       attempt([&] { context_->current(); });
-      if (copy_stream_) {
-        attempt([&] { check(cuStreamSynchronize(copy_stream_)); });
-        attempt([&] { check(cuStreamDestroy(copy_stream_)); });
-        copy_stream_ = nullptr;
-      }
       ring_.reset();
+      rf_pool_.reset();
     }
     if (control_)
       attempt([&] { control_->stop(); });

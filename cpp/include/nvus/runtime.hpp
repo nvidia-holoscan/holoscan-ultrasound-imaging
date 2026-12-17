@@ -59,6 +59,12 @@ public:
   // configuration/resources stay locked; implementations must not perform
   // device programming or readback here.
   virtual void set_transmit_sequence(const PreparedSequence &) = 0;
+  // Optional, already-decided immutable next sequence. May authorize the first
+  // next-frame shot within the existing hardware lookahead bound; no submission
+  // occurs in this staging call. Unsupported adapters reject before acquisition.
+  virtual void stage_next_transmit_sequence(std::shared_ptr<const PreparedSequence>) {
+    throw std::logic_error("Hardware does not support next-sequence staging");
+  }
   virtual void start_receiver() = 0; // Must not transmit.
   // Owns trigger + receive. Honor cancellation/deadline; returned DMA storage
   // must not be reused until ownership AND consumer fences allow reuse.
@@ -114,8 +120,14 @@ struct Status {
 class Run {
 public:
   using NativePolicy = std::function<PreparedSequence(const Observation &)>;
+  // The owner must keep the sequence immutable through its final release.
+  // Run still validates every returned sequence before installing it.
+  using SharedNativePolicy = std::function<std::shared_ptr<const PreparedSequence>(const Observation &)>;
+  // An explicitly feedback-independent policy decision, made before the current
+  // rollout begins. The returned immutable owner is validated before staging.
+  using PlannedNativePolicy = std::function<std::shared_ptr<const PreparedSequence>()>;
   Run(std::shared_ptr<Hardware>, PreparedSequence, RunOptions = {},
-      NativePolicy = {});
+      NativePolicy = {}, SharedNativePolicy = {}, PlannedNativePolicy = {});
   ~Run();
   Run(const Run &) = delete;
   Run &operator=(const Run &) = delete;
@@ -135,6 +147,15 @@ private:
   PreparedSequence sequence_;
   RunOptions options_;
   NativePolicy native_policy_;
+  SharedNativePolicy shared_native_policy_;
+  PlannedNativePolicy planned_native_policy_;
+  std::shared_ptr<const PreparedSequence> shared_sequence_;
+  bool has_native_policy() const {
+    return bool(native_policy_) || bool(shared_native_policy_) || bool(planned_native_policy_);
+  }
+  const PreparedSequence &current_sequence() const {
+    return shared_sequence_ ? *shared_sequence_ : sequence_;
+  }
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::thread worker_;
@@ -168,6 +189,7 @@ public:
   void program(const PreparedSequence &) override;
   void verify(const PreparedSequence &) override;
   void set_transmit_sequence(const PreparedSequence &) override;
+  void stage_next_transmit_sequence(std::shared_ptr<const PreparedSequence>) override {}
   void start_receiver() override;
   Buffer acquire(const Event &, const std::atomic_bool &,
                  Clock::time_point) override;

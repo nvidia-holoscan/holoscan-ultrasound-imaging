@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "nvus/cuda_buffer.hpp"
+#include "nvus/perf.hpp"
 #include <cuda.h>
 #include <stdexcept>
 
@@ -95,8 +96,7 @@ struct Allocation {
     }
   }
 };
-Buffer make_buffer(size_t bytes, int index, uintptr_t source,
-                   uintptr_t stream) {
+std::shared_ptr<Allocation> allocate(size_t bytes, int index) {
   if (!bytes || index < 0)
     throw std::invalid_argument(
         "CUDA buffer requires positive bytes and a device");
@@ -111,21 +111,35 @@ Buffer make_buffer(size_t bytes, int index, uintptr_t source,
     check(cuMemAlloc(&owner->data, bytes), "allocate RF snapshot");
     check(cuEventCreate(&owner->produced, CU_EVENT_DISABLE_TIMING),
           "producer event");
-    if (source)
-      check(cuMemcpyDtoDAsync(owner->data, source, bytes,
+  }
+  return owner;
+}
+void produce(const std::shared_ptr<Allocation>& owner, uintptr_t source,
+             uintptr_t stream) {
+  Current current(owner->context);
+  try {
+    if (source) {
+      auto span = perf::Span::gpu("acquire.rf_copy", stream);
+      check(cuMemcpyDtoDAsync(owner->data, source, owner->size,
                               reinterpret_cast<CUstream>(stream)),
             "snapshot RF");
-    else
-      check(cuMemsetD8Async(owner->data, 0, bytes,
+    } else
+      check(cuMemsetD8Async(owner->data, 0, owner->size,
                             reinterpret_cast<CUstream>(stream)),
             "initialize RF");
     check(cuEventRecord(owner->produced, reinterpret_cast<CUstream>(stream)),
           "record producer fence");
+  } catch (...) {
+    if (cuStreamSynchronize(reinterpret_cast<CUstream>(stream)) != CUDA_SUCCESS)
+      owner->quarantined = true;
+    throw;
   }
+}
+Buffer lease(const std::shared_ptr<Allocation>& owner, int index) {
   Buffer result;
   result.owner = owner;
   result.data = owner->data;
-  result.size = bytes;
+  result.size = owner->size;
   result.kind = MemoryKind::Cuda;
   result.device = index;
   result.wait_ready = [owner] { owner->ready(); };
@@ -143,13 +157,65 @@ Buffer make_buffer(size_t bytes, int index, uintptr_t source,
   return result;
 }
 } // namespace
+struct CudaBufferPool::Impl {
+  int device;
+  size_t cursor = 0;
+  std::mutex mutex;
+  std::vector<std::shared_ptr<Allocation>> slots;
+};
+CudaBufferPool::CudaBufferPool(size_t bytes, int device, size_t slots)
+    : impl_(std::make_unique<Impl>()) {
+  if (!slots || slots > 4096 || !bytes || bytes > (size_t{1} << 30) / slots)
+    throw std::invalid_argument("RF pool requires 1..4096 slots and at most 1 GiB");
+  impl_->device = device;
+  for (size_t i = 0; i < slots; ++i)
+    impl_->slots.push_back(allocate(bytes, device));
+}
+CudaBufferPool::~CudaBufferPool() = default;
+Buffer CudaBufferPool::copy(uintptr_t source, uintptr_t stream) {
+  if (!source)
+    throw std::invalid_argument("source CUDA pointer is required");
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  for (size_t n = 0; n < impl_->slots.size(); ++n) {
+    auto index = (impl_->cursor + n) % impl_->slots.size();
+    auto& slot = impl_->slots[index];
+    if (slot.use_count() != 1 || slot->quarantined)
+      continue;
+    Current current(slot->context);
+    std::lock_guard<std::mutex> readers(slot->mutex);
+    bool ready = true;
+    auto query = [&](CUevent event) {
+      auto status = cuEventQuery(event);
+      if (status == CUDA_ERROR_NOT_READY)
+        ready = false;
+      else
+        check(status, "RF pool fence query");
+    };
+    query(slot->produced);
+    for (auto event : slot->consumers)
+      query(event);
+    if (!ready)
+      continue;
+    for (auto event : slot->consumers)
+      check(cuEventDestroy(event), "RF pool consumer fence destroy");
+    slot->consumers.clear();
+    produce(slot, source, stream);
+    impl_->cursor = (index + 1) % impl_->slots.size();
+    return lease(slot, impl_->device);
+  }
+  throw std::runtime_error("RF snapshot pool exhausted: retained leases or GPU readers");
+}
 Buffer copy_cuda_buffer(uintptr_t source, size_t bytes, int device,
                         uintptr_t stream) {
   if (!source)
     throw std::invalid_argument("source CUDA pointer is required");
-  return make_buffer(bytes, device, source, stream);
+  auto owner = allocate(bytes, device);
+  produce(owner, source, stream);
+  return lease(owner, device);
 }
 Buffer allocate_cuda_buffer(size_t bytes, int device) {
-  return make_buffer(bytes, device, 0, 0);
+  auto owner = allocate(bytes, device);
+  produce(owner, 0, 0);
+  return lease(owner, device);
 }
 } // namespace nvus

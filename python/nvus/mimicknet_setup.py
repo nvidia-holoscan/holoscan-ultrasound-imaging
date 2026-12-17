@@ -4,8 +4,10 @@
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
+import ssl
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
@@ -14,10 +16,26 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from .mimicknet import MODEL_SHA256, SOURCE_COMMIT, MimickNet, build_engine
+from .mimicknet import (MODEL_SHA256, SOURCE_COMMIT, EngineCompatibilityError,
+                        MimickNet, build_engine)
 
 MODEL_URL = (f'https://raw.githubusercontent.com/Ouwen/MimickNet/{SOURCE_COMMIT}/'
              'examples/models/mimicknet_1568473738-210304.h5')
+
+
+MODEL_MAX_BYTES = 1 << 20  # the pinned weights are 319,836 bytes
+
+
+def download_weights():
+    context = ssl.create_default_context()  # verifies certificate chain and hostname
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    with urlopen(MODEL_URL, timeout=30, context=context) as response:
+        payload = response.read(MODEL_MAX_BYTES + 1)
+    if len(payload) > MODEL_MAX_BYTES:
+        raise ValueError(f'MimickNet weights exceed {MODEL_MAX_BYTES} bytes')
+    if hashlib.sha256(payload).hexdigest() != MODEL_SHA256:
+        raise ValueError('MimickNet weights checksum mismatch')
+    return payload
 
 
 def export_onnx(weights, output):
@@ -83,22 +101,29 @@ def prepare(engine):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if any(engine.with_suffix(suffix).exists() for suffix in suffixes):
             try:
+                provenance = json.loads(engine.with_suffix('.json').read_text())
+                for suffix, expected in (('.h5', MODEL_SHA256), ('.onnx', provenance['onnx_sha256'])):
+                    asset = engine.with_suffix(suffix)
+                    if asset.exists() and hashlib.sha256(asset.read_bytes()).hexdigest() != expected:
+                        raise ValueError(f'{asset} checksum mismatch')
                 warmup(engine)
+            except EngineCompatibilityError as error:
+                print(f'{error}. Rebuilding MimickNet for this runtime/GPU.', flush=True)
             except Exception as error:
                 raise RuntimeError(f'{error}. Existing assets preserved; select a new '
                                    'MIMICKNET_ENGINE_PATH and rerun ./setup --mimicknet.') from error
-            print(f'Reusing MimickNet: {engine}')
-            return
+            else:
+                print(f'Reusing MimickNet: {engine}')
+                return
         with TemporaryDirectory(prefix='mimicknet-', dir=engine.parent) as directory:
             staged = Path(directory) / engine.name
             print(f'Downloading MimickNet weights (CC BY-NC 4.0): {MODEL_URL}', flush=True)
-            with urlopen(MODEL_URL, timeout=30) as response:
-                staged.with_suffix('.h5').write_bytes(response.read())
+            staged.with_suffix('.h5').write_bytes(download_weights())
             export_onnx(staged.with_suffix('.h5'), staged.with_suffix('.onnx'))
             build_engine(staged, staged.with_suffix('.onnx'))
             warmup(staged)
             for suffix in suffixes:
-                os.link(staged.with_suffix(suffix), engine.with_suffix(suffix))
+                os.replace(staged.with_suffix(suffix), engine.with_suffix(suffix))
         print(f'MimickNet ready: {engine}')
 
 

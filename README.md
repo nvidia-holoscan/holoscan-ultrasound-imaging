@@ -13,7 +13,7 @@ robot that senses echoes, reasons about the world, and dynamically chooses every
 transmit to close the sense–reason–act loop.
 
 The implementation uses NVIDIA Holoscan Sensor Bridge (HSB), native C++
-acquisition, CUDA reconstruction, and a live B-mode viewer.
+acquisition, HSDK 5 scheduling and CUDA reconstruction, and a live B-mode viewer.
 The reference setup uses the TI AFE5932EVM, its AFE5932 receivers and TX73L64
 transmitters, and a Sonosray L12-5 D probe.
 
@@ -21,7 +21,7 @@ transmitters, and a Sonosray L12-5 D probe.
 We hope it helps you learn, tinker, and build—and invite you to share your ideas,
 improvements, and discoveries so we can learn from one another.*
 
-*This is an early **v0.1** reference for evaluation, learning, and extension.
+*This is an early **v0.2** reference for evaluation, learning, and extension.
 APIs and data formats may change. It is not a production medical device or a
 clinically validated system.*
 
@@ -36,7 +36,7 @@ are in the [hardware shopping list](docs/hardware.md).
 After setup, run these from the project folder on the host:
 
 ```bash
-# Check software dependencies; no hardware access.
+# Check software dependencies, board link MTU and display; does not open hardware.
 ./nvus doctor
 
 # Receive-only patterns; board must be idle and exclusively available.
@@ -63,6 +63,7 @@ For updates, follow [Update the software](docs/setup.md#update-the-software).
 
 ## Development
 
+- [Pipeline map](docs/pipeline.md): processing stages, CPU/GPU/FPGA placement and source links.
 - [SDK build](docker/README.md): dependency pins and patches.
 - [MimickNet](third_party/mimicknet/README.md): model preparation and offline GPU checks.
 - [Contributing](CONTRIBUTING.md): contribution guidelines.

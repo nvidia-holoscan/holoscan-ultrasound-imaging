@@ -29,6 +29,8 @@ struct PolicyObservation {
 class Policy {
 public:
   virtual ~Policy() = default;
+  // Unknown/adaptive policies receive complete feedback unless they opt out.
+  virtual bool needs_completed_feedback() const { return true; }
   virtual std::vector<TransmitEvent>
   next(size_t count, const PolicyObservation &) const = 0;
 };
@@ -36,6 +38,7 @@ public:
 class Pw4cmPolicy final : public Policy {
 public:
   explicit Pw4cmPolicy(std::vector<double>, std::string label = "pw4cm");
+  bool needs_completed_feedback() const override { return false; }
   std::vector<TransmitEvent>
   next(size_t, const PolicyObservation &) const override;
   const std::vector<double> &angles() const { return angles_; }
@@ -48,6 +51,7 @@ class CompositePolicy final : public Policy {
 public:
   CompositePolicy(std::shared_ptr<Pw4cmPolicy>,
                   std::shared_ptr<Pw4cmPolicy>, Composition);
+  bool needs_completed_feedback() const override { return false; }
   std::vector<TransmitEvent>
   next(size_t, const PolicyObservation &) const override;
 private:
@@ -70,6 +74,10 @@ struct PolicyLimits {
   uint64_t groups = 12, max_duration_ms = 120000;
   size_t queue_capacity = 2;
   bool host_pacing = true, continuous = false;
+  // Zero follows queue_capacity; an explicit bound controls only raw rollouts.
+  size_t rollout_queue_capacity = 0;
+  bool frame_lookahead = false;
+  PlaneWaveConfig plane_wave_config;
 };
 // The only policy execution path. rollout_length changes feedback granularity,
 // never the executor or physical acquisition semantics.
@@ -98,6 +106,7 @@ private:
   std::atomic<uint64_t> published_{0};
   std::shared_ptr<Run> run_;
   std::shared_ptr<Batch> policy_batch_;
+  std::optional<PlaneWaveAction> group_action_cache_;
   std::deque<std::shared_ptr<Batch>> batches_;
   std::map<uint64_t, Group> groups_;
   std::thread worker_;

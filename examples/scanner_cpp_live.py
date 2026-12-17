@@ -7,6 +7,7 @@ Inspection and simulation never open hardware. With --commissioning:
 This will start the ultrasound hardware. No Python per-frame policy or packet compiler.
 """
 import argparse
+from collections import deque
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
@@ -25,9 +26,11 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import nvus
+from nvus import perf
 from nvus.hardware import ownership
 from nvus import _scanner as cpp
 from nvus.native_observation import observation_view, prepared_view
+from nvus.pipeline import PW4CM
 from nvus.scanner import ObservationRecorder
 from nvus.scanner_sequence import BoardConfig
 from nvus.scanner_timing import Cadence, inspect_timing
@@ -55,12 +58,28 @@ def command_output(*command):
 
 def verify_installed_python():
     """Refuse an installed environment whose Python package differs from this tree."""
+    execution_build = dict(holoscan_version=cpp.holoscan_version,
+                           allowed_cpus=sorted(os.sched_getaffinity(0)),
+                           requested_acquisition_cpu=os.environ.get('NVUS_ACQUIRE_CPU'))
+    for name in ('NVUS_ACQUIRE_CPU',):
+        value = os.environ.get(name)
+        if value is not None and (not value.isascii() or not value.isdecimal()
+                                  or int(value) not in execution_build['allowed_cpus']):
+            raise RuntimeError(f'{name} must select a CPU in the process allowance')
+    libraries = {Path(line.split()[-1]).resolve()
+                 for line in Path('/proc/self/maps').read_text().splitlines()
+                 if 'libholoscan_core.so' in line}
+    expected = Path(cpp.holoscan_library).resolve()
+    if libraries != {expected}:
+        raise RuntimeError(f'HSDK runtime differs from build: {libraries}; expected {expected}')
+    execution_build['holoscan_library'] = str(expected)
+    execution_build['holoscan_library_sha256'] = file_sha256(expected)
     if not os.environ.get('NVUS_USE_INSTALLED'):
         extension = Path(cpp.__file__).resolve()
         return {'mode': 'source-tree', 'verified': False,
                 'extension': str(extension),
                 'extension_sha256': file_sha256(extension),
-                'sdk_available': cpp.sdk_available}
+                'sdk_available': cpp.sdk_available, **execution_build}
     source = REPOSITORY / 'python' / 'nvus'
     if not source.is_dir():
         raise RuntimeError('Run PW4cm from the project folder')
@@ -94,7 +113,7 @@ def verify_installed_python():
             'build_revision': getattr(cpp, 'repository_revision', None),
             'source_sha256': hashes, 'extension': str(extension),
             'extension_sha256': file_sha256(extension),
-            'sdk_available': cpp.sdk_available}
+            'sdk_available': cpp.sdk_available, **execution_build}
 
 
 def repository_metadata():
@@ -117,9 +136,13 @@ class RfRecording:
         self.paths = []
         self.connection = {}
         raw_per_frame = sum(event.samples * 96 for event in prepared.events)
-        self.raw_bytes = raw_per_frame * self.frames
+        # Serial receive cannot acquire faster than the total sample window.
+        capture_seconds = sum(event.samples for event in prepared.events) / prepared.board.sample_rate_hz
+        estimated_frames = self.frames or (max(0, args.frame_limit - self.skip)
+            if args.frame_limit else math.ceil(args.max_seconds / capture_seconds))
+        self.raw_bytes = raw_per_frame * estimated_frames
         self.estimated_bytes = (self.raw_bytes + self.RUN_METADATA_RESERVE_BYTES
-                                + self.frames * self.FRAME_METADATA_RESERVE_BYTES)
+                                + estimated_frames * self.FRAME_METADATA_RESERVE_BYTES)
         self.repository = repository_metadata()
         parent = self.directory.parent
         if not parent.is_dir():
@@ -131,17 +154,22 @@ class RfRecording:
                 f'only {available} bytes available')
         self.available_bytes_before = available
         self.directory.mkdir()  # Never merge with or overwrite prior results.
-        self.recorder = ObservationRecorder(self.directory / 'observations')
+        self.recorder = ObservationRecorder(self.directory / 'observations', prepared,
+                                            device=0 if args.commissioning else -1)
         self.environment = environment
         print(f'RF recording estimate: {self.raw_bytes} raw bytes; '
               f'{self.estimated_bytes} bytes including metadata reserve; '
               f'{available} bytes available')
 
     def consume(self, frame_index, observation):
-        if frame_index < self.skip or len(self.paths) >= self.frames:
+        if frame_index < self.skip or (self.frames and len(self.paths) >= self.frames):
             return
         path = self.recorder.write(observation)
         self.paths.append(str(path.relative_to(self.directory)))
+
+    def expected_frames(self, received_events):
+        # PW4cm receives 64 shots per frame; a timed run may end mid-frame.
+        return self.frames or max(0, received_events // 64 - self.skip)
 
     def manifest(self, args, initial, summary, error):
         result = summary.get('result', {})
@@ -154,9 +182,9 @@ class RfRecording:
             repository=self.repository, environment=self.environment,
             requested=dict(frame_limit=args.frame_limit,
                 continuous=args.continuous, max_seconds=args.max_seconds,
-                record_rf_skip=self.skip, record_rf_frames=self.frames,
-                rollout_length=args.rollout_length,
-                queue_capacity=args.queue_capacity,
+                record_rf_skip=self.skip, record_rf_frames=self.frames or 'all',
+                rollout_length=PW4CM.rollout_length,
+                queue_capacity=PW4CM.queue_capacity,
                 receive_attenuation_code=initial.board.receive_attenuation_code,
                 receive_source_ohms=initial.board.receive_source_ohms,
                 receive_dtgc_start_db=initial.board.receive_dtgc_start_db,
@@ -172,7 +200,8 @@ class RfRecording:
             storage=dict(raw_bytes_estimate=self.raw_bytes,
                 total_bytes_estimate=self.estimated_bytes,
                 available_bytes_before=self.available_bytes_before),
-            recorded=dict(count=len(self.paths), observations=self.paths),
+            recorded=dict(count=len(self.paths), observations=self.paths,
+                          writer=self.recorder.statistics),
             acquisition=result, connection=connection,
             acceptance=dict(
                 complete=(error is None
@@ -183,19 +212,37 @@ class RfRecording:
                                    and result.get('received_events')
                                        == 64 * args.frame_limit
                                    and result.get('completion') == 'Repetitions'))
-                          and len(self.paths) == self.frames
+                          and len(self.paths) == self.expected_frames(result['received_events'])
                           and connection.get('restoration', {}).get('restored') is True)))
 
     def finalize(self, args, initial, summary, error=None):
-        serialized = json.dumps(self.manifest(args, initial, summary, error),
-                                indent=2, allow_nan=False) + '\n'
+        close_error = None
+        try:
+            self.recorder.close()
+        except Exception as exc:
+            close_error = exc
+        manifest = self.manifest(args, initial, summary, error or close_error)
+        if error is not None and close_error is not None:
+            message = f'RF writer: {type(close_error).__name__}: {close_error}'
+            manifest['error'] = summary['error'] = f"{manifest['error']}; {message}"
+            print(message, file=sys.stderr)
+        serialized = json.dumps(manifest, indent=2, allow_nan=False) + '\n'
         path = self.directory / 'metadata.json'
         with path.open('x') as output:
             output.write(serialized)
+            output.flush()
+            os.fsync(output.fileno())
+        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        if close_error is not None and error is None:
+            raise close_error
 
 
 def prefer_performance_cores():
-    """Pin acquisition and receive to distinct fastest available CPU cores."""
+    """Pin acquisition to a fastest available CPU core."""
     frequencies = {}
     for cpu in os.sched_getaffinity(0):
         try:
@@ -207,9 +254,9 @@ def prefer_performance_cores():
         return
     fastest = sorted(cpu for cpu, hz in frequencies.items()
                      if hz == max(frequencies.values()))
-    if len(fastest) >= 2:
+    if fastest:
         os.environ.setdefault('NVUS_ACQUIRE_CPU', str(fastest[0]))
-        os.environ.setdefault('NVUS_RECEIVE_CPU', str(fastest[1]))
+
 
 
 class Images:
@@ -217,22 +264,47 @@ class Images:
     def __init__(self):
         self.processor = None
         self.angles = None
+        self.processing_ms = deque(maxlen=65536)
+        from nvus.scanner_display import PinnedReadback
+        self._readback = PinnedReadback()
+
+    def valid(self, db):
+        import cupy as cp
+        if db.shape != (528, 519):
+            return False
+        finite = cp.isfinite(db).all()
+        return bool(self._readback.copy(finite))
 
     def process(self, observation, action):
         from nvus.scanner_processing import Processor, Reconstruction
         angles = tuple(action.angles_deg)
         if self.processor is None:
             self.angles = angles
-            self.processor = Processor(Reconstruction(angles_deg=angles,
+            settings = Reconstruction(angles_deg=angles,
                 depth_mm=action.config.depth_mm, c=action.config.sound_speed_m_s,
-                onset_sample=183, iq_profile='live_fir31', db_percentile=99.7))
+                minimum_iq_samples=max(0, action.config.capture_samples - 183),
+                onset_sample=183, iq_profile='live_fir31', db_percentile=99.7)
+            self.processor = Processor(settings)
         if angles != self.angles:
             raise RuntimeError('PW4cm observation geometry changed unexpectedly')
-        return self.processor.process(observation).db
+        started = time.monotonic_ns()
+        image = self.processor.process(observation)
+        self.processing_ms.append((time.monotonic_ns() - started) / 1e6)
+        return image.db
+
+    def close(self):
+        if self.processor is not None:
+            self.processor.close()
 
     @property
     def report(self):
-        return dict(presentation='single PW4cm image', angles_deg=self.angles)
+        report = dict(presentation='single PW4cm image', angles_deg=self.angles,
+                      processing_ms=list(self.processing_ms),
+                      processing_timing='Host process() duration including initialization; '
+                                        'last 65536 frames; not a GPU-only measurement')
+        if self.processor is not None:
+            report['processing_plan'] = json.loads(self.processor.plan_json)
+        return report
 
 
 class RunResources:
@@ -240,7 +312,7 @@ class RunResources:
     def __init__(self):
         self.executor = None
         self.session = None
-        self.restoration = {'restored': True, 'scope': 'simulation; no device access'}
+        self.restoration = {'restored': False, 'scope': 'not initialized'}
 
     @property
     def readback(self):
@@ -249,6 +321,7 @@ class RunResources:
 
 def make_hardware(args, initial, resources):
     if not args.commissioning:
+        resources.restoration = {'restored': True, 'scope': 'simulation; no device access'}
         return cpp.FakeHardware()
     from nvus.scanner_hardware import _HsbSession
     prefer_performance_cores()
@@ -256,6 +329,8 @@ def make_hardware(args, initial, resources):
         args.hololink, initial.board, args.ibv_name, 0, 1024, True)
     config = resources.session.open(initial)
     config.rx_arm_delay_s = args.rx_arm_delay_s
+    config.rf_pool_slots = PW4CM.rf_pool_slots
+    config.rf_copy_batch = PW4CM.rf_copy_batch
     execution = cpp.HsbExecutionConfig()
     execution.fpga_auto_start = args.fpga_auto_sync_start
     execution.fpga_auto_guard_ticks = round(
@@ -279,14 +354,17 @@ def make_hardware(args, initial, resources):
 
 def make_executor(args, hardware):
     limits = cpp.PolicyLimits()
+    limits.plane_wave_config = plane_wave_config(args)
     limits.groups = args.frame_limit
     limits.max_duration_ms = math.ceil(args.max_seconds * 1000)
-    limits.queue_capacity = args.queue_capacity
+    limits.queue_capacity = PW4CM.queue_capacity
+    limits.rollout_queue_capacity = PW4CM.rollout_queue_capacity
     limits.host_pacing = not args.fpga_auto_sync_start
+    limits.frame_lookahead = True
     limits.continuous = args.continuous
     angles = [-7.75 + .5*index for index in range(32)]
     policy = cpp.Pw4cmPolicy(angles)
-    return cpp.PolicyExecutor(hardware, policy, args.rollout_length, limits)
+    return cpp.PolicyExecutor(hardware, policy, PW4CM.rollout_length, limits)
 
 
 def stop_executor(executor):
@@ -306,13 +384,13 @@ def stop_executor(executor):
 def restore_hardware(resources, quiescent):
     if resources.session is None:
         return []
-    if not quiescent:
-        return [RuntimeError(
-            'Analog restoration skipped: C++ shutdown is unverified')]
     try:
+        if not quiescent:
+            raise RuntimeError('Analog restoration skipped: C++ shutdown is unverified')
         resources.restoration = resources.session.close()
         return []
     except BaseException as error:
+        resources.restoration = dict(resources.session.restoration, restored=False, error=str(error))
         return [error]
 
 
@@ -329,13 +407,19 @@ def finish_run(resources, primary):
 
 
 @contextmanager
-def cpp_policy_run(args, initial, resources=None):
+def cpp_policy_run(args, initial, resources, display, performance=None):
     """Start one supervised C++ run, then stop and restore it in safety order."""
-    resources = RunResources() if resources is None else resources
     try:
+        if display.closed:
+            raise RuntimeError('Viewer closed before hardware initialization')
         hardware = make_hardware(args, initial, resources)
+        if performance is not None:
+            performance.start()
         resources.executor = make_executor(args, hardware)
+        if display.closed:
+            raise RuntimeError('Viewer closed during initialization; acquisition cancelled')
         resources.executor.start()
+        display.stop_on_exit(resources.executor.stop)
         yield resources
     finally:
         finish_run(resources, sys.exc_info()[1])
@@ -353,46 +437,55 @@ def validate_frame(frame, index, board):
     return observation
 
 
-def render_frame(args, images, display, observation, action):
+def render_frame(args, images, display, observation, action, cadence):
     if not (args.commissioning or args.process):
         return True
     import cupy as cp
     db = images.process(observation, action)
-    if db.shape != (528, 519) or not bool(cp.isfinite(db).all()):
+    if not images.valid(db):
         raise RuntimeError('Invalid reconstructed image')
-    scanner = None
-    if args.commissioning:
-        event = observation.prepared.events[0]
-        board = observation.prepared.board
-        scanner = dict(
-            probe_name='L7-3', probe_type='Linear 128', mode='B-Mode · PW Compound',
-            depth_mm=float(action.config.depth_mm),
-            tx_frequency_mhz=float(event.actual_frequency_hz / 1e6),
-            pulse_cycles=event.request.transmit.waveform.cycles,
-            angles=len(action.angles_deg), dynamic_range_db=50,
-            receive_attenuation_db=board.receive_attenuation_code * .25,
-            receive_source_ohms=board.receive_source_ohms,
-            dtgc_start_db=board.receive_dtgc_start_db,
-            dtgc_ramp_us=board.receive_dtgc_ramp_us,
-            analog_lpf_mhz=board.analog_lpf_mhz)
-    return display.show(db, scanner)
+    # valid() already waits for GPU completion through pinned scalar readback.
+    if not display.enabled or display.report.get('ready'):
+        cadence.record_reconstruction(time.monotonic_ns())
+    return display.show(db)
+
+
+def scanner_metadata(prepared, depth_mm, angles):
+    event, board = prepared.events[0], prepared.board
+    return dict(
+        probe_name='L12-5 D', probe_type='Linear 128', mode='B-Mode · PW Compound',
+        depth_mm=float(depth_mm),
+        tx_frequency_mhz=float(event.actual_frequency_hz / 1e6),
+        pulse_cycles=event.request.transmit.waveform.cycles,
+        angles=angles, dynamic_range_db=50,
+        receive_attenuation_db=board.receive_attenuation_code * .25,
+        receive_source_ohms=board.receive_source_ohms,
+        dtgc_start_db=board.receive_dtgc_start_db,
+        dtgc_ramp_us=board.receive_dtgc_ramp_us,
+        analog_lpf_mhz=board.analog_lpf_mhz)
 
 
 def consume_frames(args, executor, images, display, cadence, board, recording=None):
     count = 0
     try:
         while True:
-            frame = executor.next(100)  # Periodically return for signals/UI.
+            with perf.cpu('queue.frames.pop_wait'):
+                frame = executor.next(100)  # Periodically return for signals/UI.
+            if display.closed:
+                return count, True, False
             if frame is None:
-                if executor.wait(0):
+                # The last frame can arrive between a timed-out next() and wait().
+                if executor.wait(0) and not executor.status().queued_observations:
                     return count, False, False
                 continue
             observation = validate_frame(frame, count, board)
             if recording is not None:
                 recording.consume(count, observation)
-            shown = render_frame(args, images, display, observation, frame.action)
+            with perf.cpu('image.consume', observation.id):
+                shown = render_frame(args, images, display, observation, frame.action, cadence)
             count += 1
             cadence.record(observation, time.monotonic_ns())
+            display.set_trigger_rate(cadence.transmit_events_per_second)
             if not shown:
                 return count, True, False
     except KeyboardInterrupt:
@@ -421,9 +514,12 @@ def validate_completion(args, status, count, window_closed, operator_stopped,
         if not (window_closed or operator_stopped) and incomplete:
             raise RuntimeError(
                 f'Incomplete run: {count}/{args.frame_limit}; {status.reason}')
-    if recording is not None and len(recording.paths) != recording.frames:
-        raise RuntimeError(
-            f'Incomplete RF recording: {len(recording.paths)}/{recording.frames}')
+    if recording is not None:
+        recording.recorder.close()
+        expected = recording.expected_frames(status.received_events)
+        written = recording.recorder.statistics['written']
+        if not written == len(recording.paths) == expected:
+            raise RuntimeError(f'Incomplete RF recording: {written}/{expected} frames written')
 
 
 def make_enhancement(args):
@@ -440,38 +536,54 @@ def make_enhancement(args):
     return operation
 
 
-def acquire(args, initial, recording=None):
+def acquire(args, initial, recording=None, performance=None, summary=None):
     from nvus.scanner_display import Display
     cadence, images = Cadence(), Images()
     enhancement = make_enhancement(args)
     display = Display(scale=1., enabled=args.commissioning and not args.no_display,
                       enhancement=enhancement, enhancement_enabled=args.mimicknet,
-                      pretty=args.pretty)
+                      pretty=args.pretty, pinned_readback=True)
     started = time.monotonic()
     resources = RunResources()
     try:
-        with closing(display), cpp_policy_run(args, initial, resources) as resources:
-            executor = resources.executor
-            count, window_closed, operator_stopped = consume_frames(
-                args, executor, images, display, cadence, initial.board, recording)
+        with closing(display):
+            display.start((528, 519), scanner_metadata(
+                initial, plane_wave_config(args).depth_mm, 32))
+            with cpp_policy_run(args, initial, resources, display, performance):
+                executor = resources.executor
+                count, window_closed, operator_stopped = consume_frames(
+                    args, executor, images, display, cadence, initial.board, recording)
     finally:
+        if summary is not None:
+            summary['cleanup'] = dict(readback=resources.readback, restoration=resources.restoration)
+            if resources.executor is not None:
+                stopped = resources.executor.status()
+                summary['cleanup']['executor'] = dict(completion=stopped.reason.name,
+                    cleanup_error=stopped.cleanup_error, completed_groups=stopped.completed_groups,
+                    received_events=stopped.received_events)
         if recording is not None:
             recording.connection = dict(readback=resources.readback,
                                         restoration=resources.restoration)
+        images.close()
     status = executor.status()
     validate_completion(args, status, count, window_closed, operator_stopped,
                         recording)
+    timings = cadence.report()
+    if display.enhancement is not None and display.enabled:
+        timings['consumer_enqueue_fps'] = timings['pipeline_fps']
+        timings['pipeline_fps'] = display.report['submitted_fps']
+        timings['submission_measurement'] = 'Worker after enhanced image readback and viewer submission; queued work drained before reporting.'
     return dict(simulated=not args.commissioning, frames=count,
         completed_logical_transmits=32 * status.completed_groups,
         completed_groups=status.completed_groups, received_events=status.received_events,
         completion=status.reason.name, window_closed=window_closed,
         operator_stopped=operator_stopped,
-        elapsed_s=time.monotonic()-started, cadence=cadence.report(), display=display.report,
+        elapsed_s=time.monotonic()-started, cadence=timings, display=display.report,
         connection=dict(readback=resources.readback, restoration=resources.restoration),
         observer=images.report,
         enhancement=enhancement.metadata if enhancement else None,
-        control=f'C++ PolicyExecutor rollout_length={args.rollout_length}; '
-                f'queue_capacity={args.queue_capacity}; dual_bank={args.tx_dual_bank}; '
+        control=f'C++ PolicyExecutor rollout_length={PW4CM.rollout_length}; '
+                f'queue_capacity={PW4CM.queue_capacity}; dual_bank={args.tx_dual_bank}; '
                 'no Python callbacks or transmit cache')
 
 
@@ -486,10 +598,6 @@ def parse_args(argv):
                           help='Run until Ctrl+C or the display window is closed')
     parser.add_argument('--max-seconds', type=float,
                         help='Optional run limit; defaults to 120 for finite runs')
-    parser.add_argument('--rollout-length', type=int, choices=(1, 32), default=32,
-                        help='Plane waves produced per C++ policy decision')
-    parser.add_argument('--queue-capacity', type=int, choices=range(1, 9), default=1,
-                        help='Maximum queued acquisition groups (default: 1 for low latency)')
     parser.add_argument('--fpga-auto-sync-start', action='store_true',
                         help='Launch each event in FPGA after its TX update commits')
     parser.add_argument('--fpga-auto-sync-guard-us', type=float, default=0.,
@@ -517,7 +625,7 @@ def parse_args(argv):
     parser.add_argument('--record-rf-dir', type=Path,
                         help='New directory for bounded completed-observation RF recording')
     parser.add_argument('--record-rf-frames', type=int,
-                        help='Number of completed RF frames to save')
+                        help='Completed RF frames to save; 0 saves all in a bounded run')
     parser.add_argument('--record-rf-skip', type=int,
                         help='Number of completed warm-up frames to skip before saving')
     parser.add_argument('--no-display', action='store_true', help='Live GPU reconstruction without a window')
@@ -529,7 +637,16 @@ def parse_args(argv):
     parser.add_argument('--hololink', default='192.168.0.2')
     parser.add_argument('--ibv-name')
     parser.add_argument('--report', type=Path)
+    parser.add_argument('--perf', type=Path, help='New directory for CPU/GPU block timings')
+    parser.add_argument('--perf-warmup', type=float, default=2.)
     args = parser.parse_args(argv)
+    if not math.isfinite(args.perf_warmup) or not 0 <= args.perf_warmup <= 120:
+        parser.error('perf-warmup must be finite and in [0, 120] seconds')
+    if args.perf:
+        if not (args.simulate or args.commissioning):
+            parser.error('--perf requires --simulate or --commissioning')
+        if args.perf.exists() or not args.perf.parent.is_dir():
+            parser.error('--perf must name a new directory in an existing directory')
     if (not hasattr(cpp, 'PolicyExecutor')
             or not hasattr(cpp.PolicyLimits(), 'continuous')):
         parser.error('Rebuild the C++ extension and use NVUS_USE_INSTALLED=1 with that environment')
@@ -574,8 +691,10 @@ def parse_args(argv):
     if any(value is not None for value in recording_values):
         if any(value is None for value in recording_values):
             parser.error('record-rf-dir, record-rf-frames, and record-rf-skip are required together')
-        if args.record_rf_frames < 1 or args.record_rf_skip < 0:
-            parser.error('record-rf-frames must be positive and record-rf-skip nonnegative')
+        if args.record_rf_frames < 0 or args.record_rf_skip < 0:
+            parser.error('record-rf-frames and record-rf-skip must be nonnegative')
+        if args.record_rf_frames == 0 and args.continuous and not args.max_seconds:
+            parser.error('Recording all frames requires --frames or --duration')
         if (not args.continuous
                 and args.record_rf_skip + args.record_rf_frames > args.frame_limit):
             parser.error('recorded frames plus skipped frames exceed frame-limit')
@@ -602,11 +721,12 @@ def print_result(result):
     print(f"Complete: {result['frames']} consumed frames / "
           f"{result['completed_logical_transmits']} logical transmits / "
           f"{result['received_events']} physical acquisitions; {result['completion']}; clean shutdown")
-    print(f"Pipeline {rate(cadence['pipeline_fps'])} fps | "
-          f"acquisition {rate(cadence['acquisition_fps'])} fps (host frame-start cadence)")
+    print(f"RF frame-start rate {rate(cadence['acquisition_fps'])} frames/s | "
+          f"Reconstructed images {rate(cadence['reconstruction_fps'])} images/s")
     if shown['enabled']:
-        print(f"Fresh images {rate(shown.get('new_image_fps'))} fps | "
-              f"display {rate(shown.get('redraw_hz'))} Hz | "
+        print(f"Images submitted to viewer {rate(cadence['pipeline_fps'])} images/s | "
+              f"Fresh images displayed {rate(shown.get('new_image_fps'))} images/s")
+        print(f"Viewer redraw rate {rate(shown.get('redraw_hz'))} Hz | "
               f"screen {shown.get('screen_hz')} Hz")
 
 
@@ -616,6 +736,15 @@ def write_report(path, summary):
     with path.open('x') as output:
         json.dump(summary, output, indent=2, allow_nan=False)
         output.write('\n')
+
+
+def plane_wave_config(args):
+    config = cpp.PlaneWaveConfig()
+    # Full 4-cm f/1 aperture, +/-7.75 degrees, calibrated onset and FIR31
+    # support plus rounding allowance. Geometry/calibration changes require
+    # recomputing this bound; it is not a generic depth-to-samples formula.
+    config.capture_samples = PW4CM.capture_samples
+    return config
 
 
 def main(argv=None):
@@ -629,17 +758,35 @@ def main(argv=None):
         receive_dtgc_start_db=(args.tx_dtgc_start_db if args.tx_dtgc_enable else None),
         receive_dtgc_start_us=args.tx_dtgc_start_us,
         receive_dtgc_ramp_us=args.tx_dtgc_ramp_us)
-    initial = prepared_view(cpp.compile_plane_waves(angles), board)
-    summary = dict(policy=f'C++ PW4cm rollout_length={args.rollout_length}',
+    initial = prepared_view(cpp.compile_plane_waves(angles, plane_wave_config(args)), board)
+    summary = dict(policy=f'C++ PW4cm rollout_length={PW4CM.rollout_length}',
+                   pipeline=vars(PW4CM),
+                   queue_capacity=PW4CM.queue_capacity,
+                   environment=environment, repository=repository_metadata(),
                    timing=inspect_timing(initial), live_validated=False)
     recording = None
+    performance = None
     error = None
     try:
+        if args.perf:
+            excluded = {'perf', 'perf_warmup', 'report', 'record_rf_dir'}
+            workload = {key: value for key, value in vars(args).items() if key not in excluded}
+            if args.mimicknet:
+                engine = Path(os.environ.get('MIMICKNET_ENGINE_PATH',
+                                             REPOSITORY / '.runtime/mimicknet.engine'))
+                workload['mimicknet_engine_sha256'] = file_sha256(engine)
+            performance = perf.Recording(args.perf, dict(
+                workload=dict(kind='pw4cm_live' if args.commissioning else 'pw4cm_simulation',
+                              args=workload),
+                provenance=dict(repository=repository_metadata(), installed=environment,
+                                native_source_sha256=cpp.native_source_sha256)),
+                warmup_seconds=args.perf_warmup, use_gpu=args.commissioning or args.process,
+                defer=True)
         if args.record_rf_dir is not None:
             recording = RfRecording(args, initial, environment)
         if args.simulate or args.commissioning:
             with ownership() if args.commissioning else nullcontext():
-                result = summary['result'] = acquire(args, initial, recording)
+                result = summary['result'] = acquire(args, initial, recording, performance, summary)
             summary['live_validated'] = args.commissioning
             print_result(result)
         else:
@@ -647,11 +794,16 @@ def main(argv=None):
             print('Offline inspection only. --simulate exercises the C++ loop without hardware.')
     except BaseException as exc:
         error = exc
+        summary['error'] = f'{type(exc).__name__}: {exc}'
         raise
     finally:
-        if recording is not None:
-            recording.finalize(args, initial, summary, error)
-        write_report(args.report, summary)
+        try:
+            if recording is not None:
+                recording.finalize(args, initial, summary, error)
+            write_report(args.report, summary)
+        finally:
+            if performance is not None:
+                performance.close(summary.get('result'), error or sys.exc_info()[1])
     return summary
 
 

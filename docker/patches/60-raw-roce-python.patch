@@ -1,0 +1,97 @@
+diff --git a/python/hololink/_hololink.cpp b/python/hololink/_hololink.cpp
+--- a/python/hololink/_hololink.cpp
++++ b/python/hololink/_hololink.cpp
+@@ -44,6 +44,9 @@
+ #include <hololink/operators/discard_metadata/discard_metadata.hpp>
+ #include <hololink/operators/linux_coe_receiver/linux_coe_receiver.hpp>
+ #include <hololink/operators/linux_receiver/linux_receiver.hpp>
++#ifdef HOLOLINK_BUILD_ROCE
++#include <hololink/operators/roce_receiver/roce_receiver.hpp>
++#endif
+ #ifdef HOLOLINK_BUILD_FUSA
+ #include <hololink/operators/fusa_coe_capture/fusa_coe_capture.hpp>
+ #endif
+@@ -508,6 +511,11 @@
+         // below needs a real (possibly empty) Metadata to pass as additional_metadata, matching
+         // internal's old pybind11 binding, which bound the same no-arg py::init().
+         .def(nb::init<>())
++        .def("keys", [](const hololink::Metadata& self) {
++            std::vector<std::string> keys;
++            for (const auto& [key, value] : self) keys.push_back(key);
++            return keys;
++        })
+         // A copy, e.g. to select a different sensor of the same board with use_sensor().
+         .def(nb::init<const hololink::Metadata&>(), "source"_a)
+         // From a dict of int and str values, as internal's binding did: the board tools' metadata
+@@ -1467,6 +1475,45 @@
+             "get", [](hololink::ReceiverMemoryDescriptor& self) -> uint64_t { return static_cast<uint64_t>(self.get()); },
+             "the CUdeviceptr of the allocated memory");
+
++#ifdef HOLOLINK_BUILD_ROCE
++    nb::class_<hololink::operators::RoceReceiver>(module, "RoceReceiver")
++        .def("__init__", [](hololink::operators::RoceReceiver* self,
++                const std::string& nic, unsigned port, hololink::ReceiverMemoryDescriptor& memory,
++                size_t allocation, size_t frame_size, size_t page_size, unsigned pages,
++                size_t metadata_offset, const std::string& peer, unsigned queue_size) {
++            new (self) hololink::operators::RoceReceiver(nic.c_str(), port, memory.get(),
++                allocation, frame_size, page_size, pages, metadata_offset, peer.c_str(),
++                queue_size, memory.get_host_ptr());
++        }, nb::keep_alive<1, 4>())
++        .def("start", &hololink::operators::RoceReceiver::start, nb::call_guard<nb::gil_scoped_release>())
++        .def("close", &hololink::operators::RoceReceiver::close, nb::call_guard<nb::gil_scoped_release>())
++        .def("blocking_monitor", &hololink::operators::RoceReceiver::blocking_monitor,
++            nb::call_guard<nb::gil_scoped_release>())
++        .def("receive_path_failed", &hololink::operators::RoceReceiver::receive_path_failed)
++        .def("get_qp_number", &hololink::operators::RoceReceiver::get_qp_number)
++        .def("get_rkey", &hololink::operators::RoceReceiver::get_rkey)
++        .def("external_frame_memory", &hololink::operators::RoceReceiver::external_frame_memory)
++        .def("get_next_frame", [](hololink::operators::RoceReceiver& self, unsigned timeout_ms) {
++            hololink::operators::RoceReceiverMetadata metadata;
++            bool ok;
++            {
++                nb::gil_scoped_release release;
++                ok = self.get_next_frame(timeout_ms, metadata);
++            }
++            nb::dict result;
++            if (ok) {
++                result["frame_memory"] = static_cast<uint64_t>(metadata.frame_memory);
++                result["frame_number"] = metadata.frame_number;
++                result["received_frame_number"] = metadata.received_frame_number;
++                result["dropped"] = metadata.dropped;
++                result["bytes_written"] = metadata.frame_metadata.bytes_written;
++                result["page_number"] = metadata.imm_data & 0xfff;
++                result["metadata_psn"] = metadata.frame_metadata.psn;
++                result["completion_psn"] = metadata.imm_data >> 12;
++            }
++            return nb::make_tuple(ok, result);
++        });
++#endif
+     nb::class_<hololink::operators::LinuxReceiverMetadata>(module, "LinuxReceiverMetadata")
+         .def_ro("frame_packets_received", &hololink::operators::LinuxReceiverMetadata::frame_packets_received)
+         .def_ro("frame_bytes_received", &hololink::operators::LinuxReceiverMetadata::frame_bytes_received)
+diff --git a/python/hololink/CMakeLists.txt b/python/hololink/CMakeLists.txt
+--- a/python/hololink/CMakeLists.txt
++++ b/python/hololink/CMakeLists.txt
+@@ -62,6 +62,11 @@
+     hololink::sensors::native_imx274_camera_sensor
+ )
+
++if(HOLOLINK_BUILD_ROCE)
++  target_compile_definitions(hololink_python PRIVATE HOLOLINK_BUILD_ROCE=1)
++  target_link_libraries(hololink_python PRIVATE hololink::operators::roce_receiver)
++endif()
++
+ if(HOLOLINK_BUILD_FUSA)
+   target_link_libraries(hololink_python PRIVATE hololink::operators::fusa_coe_capture)
+ endif()
+diff --git a/python/hololink/__init__.py b/python/hololink/__init__.py
+--- a/python/hololink/__init__.py
++++ b/python/hololink/__init__.py
+@@ -202,3 +202,7 @@
+ if hasattr(_native, "resolve_geometry"):
+     resolve_geometry = _native.resolve_geometry
+     __all__.append("resolve_geometry")
++
++# Raw RoCE is optional in builds without ibverbs.
++if hasattr(_native, "RoceReceiver"):
++    RoceReceiver = _native.RoceReceiver

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "nvus/hsb_backend.hpp"
+#include "nvus/perf.hpp"
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -103,6 +104,16 @@ bool same_event(const Event &a, const Event &b) {
          a.samples == b.samples && a.rx_side == b.rx_side &&
          a.interval_ns == b.interval_ns;
 }
+bool same_sequence(const PreparedSequence &a, const PreparedSequence &b) {
+  // Identity strings alone are not proof: callers can change packet bytes while
+  // retaining an ID. Compare every field against the backend's owned value.
+  return a.id == b.id && a.config_id == b.config_id &&
+         a.programming_manifest == b.programming_manifest &&
+         a.rx_start_ticks == b.rx_start_ticks &&
+         same_resources(a.resources, b.resources) &&
+         a.events.size() == b.events.size() &&
+         std::equal(a.events.begin(), a.events.end(), b.events.begin(), same_event);
+}
 } // namespace
 HsbBackend::HsbBackend(std::shared_ptr<HsbTransport> transport,
                        HsbExecutionConfig config)
@@ -147,18 +158,26 @@ void HsbBackend::verify(const PreparedSequence &sequence) {
     throw std::runtime_error("HSB resource/configuration readback failed");
 }
 void HsbBackend::set_transmit_sequence(const PreparedSequence &sequence) {
-  const auto samples = validate_sequence(sequence);
   std::lock_guard<std::mutex> lock(mutex_);
   require(programmed_ && verified_ && receiver_started_ && !cancelled_ &&
               !stopped_,
           "Streamed transmit update requires an active verified session");
+  const bool unchanged = same_sequence(sequence, prepared_);
+  const auto samples = unchanged ? prepared_.events.front().samples
+                                 : validate_sequence(sequence);
   require(sequence.config_id == prepared_.config_id &&
               sequence.rx_start_ticks == prepared_.rx_start_ticks &&
               samples == prepared_.events.front().samples &&
               same_resources(sequence.resources, prepared_.resources),
           "Streamed transmit update cannot change session configuration, "
           "capture geometry or startup waveform resources");
-  require(!config_.tx_dual_bank || submitted_updates_.empty(),
+  if (staged_) {
+    require(same_sequence(sequence, *staged_), "Installed sequence differs from the staged decision");
+    require(!staged_submitted_ || (submitted_updates_.size() == 1 &&
+                same_event(submitted_updates_.front(), sequence.events.front())),
+            "Staged first shot differs from queued transmit update");
+  }
+  require(!config_.tx_dual_bank || submitted_updates_.empty() || staged_submitted_,
           "Adaptive sequence changed with a TX update still queued");
   // A completed policy batch is the only safe point to roll both host and
   // FPGA packet sequence counters modulo 16 bits.
@@ -170,8 +189,27 @@ void HsbBackend::set_transmit_sequence(const PreparedSequence &sequence) {
   require(wire_sequence_ <= 65535,
           "HSB sequence epoch exhausted; verified reset required");
   // Host-only handoff. Every event is still sent over Ethernet by acquire().
-  // There is deliberately no transport prepare/readback or fixed-plan cache.
-  prepared_ = sequence;
+  // Reuse only the exact already-validated host value. Session/queue/epoch checks
+  // above still run, and every physical event still crosses the transport.
+  if (!unchanged) prepared_ = sequence;
+  staged_.reset();
+  staged_submitted_ = false;
+}
+void HsbBackend::stage_next_transmit_sequence(std::shared_ptr<const PreparedSequence> sequence) {
+  require(bool(sequence), "Next transmit sequence requires an immutable owner");
+  std::lock_guard<std::mutex> lock(mutex_);
+  require(programmed_ && verified_ && receiver_started_ && !cancelled_ && !stopped_,
+          "Next transmit staging requires an active verified session");
+  require(config_.tx_dual_bank && !staged_, "Next transmit staging requires dual banks and no pending decision");
+  const bool unchanged = same_sequence(*sequence, prepared_);
+  const auto samples = unchanged ? prepared_.events.front().samples : validate_sequence(*sequence);
+  require(sequence->config_id == prepared_.config_id &&
+              sequence->rx_start_ticks == prepared_.rx_start_ticks &&
+              samples == prepared_.events.front().samples &&
+              same_resources(sequence->resources, prepared_.resources),
+          "Staged transmit decision cannot change session configuration or capture resources");
+  staged_ = std::move(sequence);
+  staged_submitted_ = false;
 }
 void HsbBackend::start_receiver() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -208,6 +246,7 @@ Buffer HsbBackend::acquire(const Event &event, const std::atomic_bool &stop,
       throw std::runtime_error("HSB acquisition deadline expired");
   };
   auto submit = [&](const Event &update) {
+    perf::Span packet_span("acquire.packet", update.event_id);
     auto stage = timing_.now();
     check();
     require(wire_sequence_ <= 65535,
@@ -215,15 +254,22 @@ Buffer HsbBackend::acquire(const Event &event, const std::atomic_bool &stop,
     auto packet = update.packet;
     packet[8] = uint8_t(wire_sequence_);
     packet[9] = uint8_t(wire_sequence_ >> 8);
+    packet_span.stop();
     timing_.add(0, stage);
 
     stage = timing_.now();
-    transport_->send_update(packet);
+    {
+      perf::Span span("acquire.submit", update.event_id);
+      transport_->send_update(packet);
+    }
     timing_.add(1, stage);
 
     stage = timing_.now();
-    if (!transport_->flush_update(deadline))
-      throw std::runtime_error("HSB update transport flush timed out");
+    {
+      perf::Span span("acquire.flush", update.event_id);
+      if (!transport_->flush_update(deadline))
+        throw std::runtime_error("HSB update transport flush timed out");
+    }
     timing_.add(2, stage);
 
     stage = timing_.now();
@@ -263,6 +309,17 @@ Buffer HsbBackend::acquire(const Event &event, const std::atomic_bool &stop,
       const auto &next = prepared_.events[event_index + 1];
       submit(next);
       submitted_updates_.push_back(next);
+    } else if (submitted_updates_.size() < 2 && staged_ && !staged_submitted_ &&
+               event_index + 1 == prepared_.events.size() && wire_sequence_ < 65535 &&
+               staged_->events.size() <= 65536 - wire_sequence_) {
+      // The next decision is already validated. Carry only its first shot,
+      // preserving the existing two-shot maximum. Leave the queue empty at an
+      // epoch boundary so the established host/FPGA wrap rule stays unchanged.
+      perf::Span ahead("acquire.cross_frame_submit");
+      const auto &next = staged_->events.front();
+      submit(next);
+      submitted_updates_.push_back(next);
+      staged_submitted_ = true;
     }
   } else {
     submit(event);
@@ -320,6 +377,8 @@ void HsbBackend::stop() {
   if (stopped_)
     return;
   transport_->stop();
+  staged_.reset();
+  staged_submitted_ = false;
   stopped_ = true;
   receiver_started_ = false;
   verified_ = false;

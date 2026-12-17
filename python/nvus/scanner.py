@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Owned RF observations and recording outside the per-shot receive path."""
-import hashlib
 import json
+import os
 from pathlib import Path
 
 
@@ -95,26 +95,48 @@ class Observation:
 
 
 class ObservationRecorder:
-    """Explicit caller-side recording of owned observations; never runs in RX."""
-    def __init__(self, directory):
+    """Bounded C++ persistence; close drains writers and reports disk failures.
+
+    The prepared sequence is shared by all frames. Each frame stores packed RF,
+    event offsets/timestamps and checksums; no GPU lease survives write().
+    """
+    def __init__(self, directory, prepared, device=-1):
+        from . import _scanner as cpp
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.prepared_id = prepared.id, prepared.config_id
+        frame_bytes = sum(e.samples * 96 for e in prepared.events)
+        self._writer = cpp.RfRecorder(str(self.directory), frame_bytes, device)
+        path = self.directory / 'prepared.json'
+        try:
+            with path.open('x') as output:
+                json.dump(prepared.manifest(), output, separators=(',', ':'), allow_nan=False)
+                output.flush()
+                os.fsync(output.fileno())
+        except Exception:
+            self._writer.close()
+            raise
 
     def write(self, observation):
-        path = self.directory/f'observation_{observation.run_id}_{observation.id}'
-        path.mkdir()  # Never overwrite an earlier capture.
-        records = []
-        for i, (record, data) in enumerate(zip(observation.records, observation.rf, strict=True)):
-            name = f'event_{i:06d}.bin'
-            (path/name).write_bytes(data)
-            records.append({'event_id':record.event_id,'rx_side':record.rx_side,
-                            'samples':record.samples,'timestamp_ns':record.timestamp_ns,
-                            'timestamp_origin':observation.timestamp_origin,
-                            'association':observation.identity_source,
-                            'file':name,'sha256':hashlib.sha256(data).hexdigest()})
-        metadata = dict(schema=1,id=observation.id,run_id=observation.run_id,
-                        boundary=observation.boundary,complete=observation.complete,error=observation.error,
-                        timestamp_origin=observation.timestamp_origin,identity_source=observation.identity_source,
-                        prepared=observation.prepared.manifest(), records=records)
-        (path/'observation.json').write_text(json.dumps(metadata,indent=2,allow_nan=False)+'\n')
-        return path
+        if (observation.prepared.id, observation.prepared.config_id) != self.prepared_id:
+            raise ValueError('Recording geometry changed')
+        records, offset = [], 0
+        for record in observation.records:
+            records.append(dict(event_id=record.event_id, rx_side=record.rx_side,
+                samples=record.samples, timestamp_ns=record.timestamp_ns,
+                timestamp_origin=observation.timestamp_origin,
+                association=observation.identity_source, offset=offset))
+            offset += record.samples * 96
+        metadata = dict(schema=2, id=observation.id, run_id=observation.run_id,
+            boundary=observation.boundary, complete=observation.complete, error=observation.error,
+            timestamp_origin=observation.timestamp_origin, identity_source=observation.identity_source,
+            records=records)
+        self._writer.submit(observation._native,
+                            json.dumps(metadata, separators=(',', ':'), allow_nan=False))
+        return self.directory / f'observation_{observation.run_id}_{observation.id}'
+
+    @property
+    def statistics(self):
+        return dict(self._writer.statistics)
+
+    def close(self):
+        self._writer.close()

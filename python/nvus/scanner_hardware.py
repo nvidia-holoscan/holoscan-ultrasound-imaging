@@ -235,9 +235,7 @@ class _HsbSession:
             control = self._control = hololink.DataChannel(metadata).hololink()
             try:
                 control.start()
-                fpga_identity = dict(
-                    hsb_ip_version=int(control.get_hsb_ip_version()),
-                    datecode=int(control.get_fpga_date()))
+                fpga_identity = fpga.check_version(control)
                 control.reset()
                 event = prepared.events[0]
                 evm = self._evm = nvus.Evm(control, nvus.EvmConfig(

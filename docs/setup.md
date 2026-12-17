@@ -48,7 +48,7 @@ Only the HSB is powered at this stage.
 
 ## 3. Prepare the host for HSB
 
-Follow NVIDIA's [HSB 2.7 Host Setup](https://docs.nvidia.com/holoscan/sensor-bridge/2-7-latest/getting-started/host-setup):
+Follow NVIDIA's [HSB 3.0 Host Setup](https://docs.nvidia.com/holoscan/sensor-bridge/3-0/getting-started/host-setup):
 
 1. Complete the common prerequisites, then the **DGX Spark** tab for a Spark host.
    For another host, select its matching instructions. Reboot where requested.
@@ -68,6 +68,14 @@ ip -br address
 rdma link show
 # Expect: an RDMA device is mapped to that interface.
 
+# Check the MTU that Host Setup configures on the board-facing connection.
+nmcli -g 802-3-ethernet.mtu connection show hololink-$EN0
+# Expect: 4200 or more. A lower value drops transmit packets while receive-only
+# tests still pass. Set it with the Host Setup commands, which persist across
+# reboots (`ip link set ... mtu` does not):
+#   sudo nmcli connection modify hololink-$EN0 802-3-ethernet.mtu 4200
+#   sudo nmcli connection up hololink-$EN0
+
 # Check the configured board address; this is not an identity check.
 ping -c 3 192.168.0.2
 # Expect: three replies from 192.168.0.2.
@@ -75,10 +83,17 @@ ping -c 3 192.168.0.2
 
 ## 4. Install the software
 
-`./setup` fetches the pinned HSB SDK, builds the project images, creates or starts
+Clone this repository with `git clone` (do not download a source archive; setup
+and provenance recording require a git checkout). `./setup` fetches the pinned HSB SDK, builds the project images, creates or starts
 container `nvus` with the project mounted, installs the package in `/opt/nvus-env`,
 and checks software dependencies. It never transmits. Plain `./setup` reuses the
 installation; `./setup --dry-run` previews the steps.
+
+HSDK 5.0 is required and is already installed in the HSB base image, which setup
+builds against. Optionally set `NVUS_HOLOSCAN_PREFIX` to a different stock
+installation compatible with the container's CUDA/CPU ABI; setup then mounts it
+read-only and builds against it. The default container is `nvus`;
+`NVUS_CONTAINER` overrides its name.
 
 MimickNet is optional and uses [CC BY-NC 4.0 model terms](../third_party/mimicknet/README.md).
 Omit `--mimicknet` to install without enhancement. With it, setup downloads pinned
@@ -94,14 +109,24 @@ weights and builds a TensorRT engine for this GPU.
 # Expect: nvus usage and available commands.
 ```
 
-Check: `doctor` reports no required dependency failures. It does not test hardware.
+Check: `doctor` reports no required dependency failures, including `board-link-mtu`
+(board-facing interface MTU of at least 4200; a low MTU drops transmit packets while receive-only
+tests still pass; set it as in step 3). It does not test hardware.
 
 ## 5. Program the FPGA
 
 Download
-[`ti_ultrasound_126d629c25eb.rpd`](https://github.com/nvidia-holoscan/holoscan-ultrasound-imaging/releases/latest/download/ti_ultrasound_126d629c25eb.rpd)
+[`ti_ultrasound_126d6dc1b0a6.rpd`](https://github.com/nvidia-holoscan/holoscan-ultrasound-imaging/releases/latest/download/ti_ultrasound_126d6dc1b0a6.rpd)
 and place it in `firmware/`. Use the checked-in
-[Hololink manifest](../firmware/manifest-ti-ultrasound-126d629c25eb.yaml).
+[Hololink manifest](../firmware/manifest-ti-ultrasound-126d6dc1b0a6.yaml).
+Verify the download against the checked-in
+[SHA-256](../firmware/ti_ultrasound_126d6dc1b0a6.rpd.sha256) before programming:
+
+```bash
+(cd firmware && sha256sum -c ti_ultrasound_126d6dc1b0a6.rpd.sha256)
+# Expect: ti_ultrasound_126d6dc1b0a6.rpd: OK. Do not program the board on any other result.
+```
+
 For modified bitfiles, see [Custom images](#custom-images).
 
 > [!WARNING]
@@ -114,11 +139,12 @@ For modified bitfiles, see [Custom images](#custom-images).
 # Program, read back and reload using the supplied manifest.
 docker exec -it -w "$PWD/firmware" nvus \
   /opt/nvus-env/bin/python -m tools.hololink --force --hololink 192.168.0.2 \
-  program manifest-ti-ultrasound-126d629c25eb.yaml
+  program manifest-ti-ultrasound-126d6dc1b0a6.yaml
 # Expect: programming, readback and reload complete; HSB version reported.
 ```
 
-The manifest checks the local RPD size and MD5.
+The manifest checks the local RPD size and MD5, the only digest the Hololink
+`program` command supports. The SHA-256 step above is the collision-resistant check.
 
 ## 6. Disconnect HSB power and assemble the ultrasound hardware
 

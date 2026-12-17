@@ -66,6 +66,23 @@ CAPTURE_CFG_TLAST_ENABLE = 0x2
 # UUID advertised by the ultrasound FPGA image.
 NVUS_FPGA_UUID = "ac192bb6-24be-c23f-d07e-2e130d9d2f0f"
 
+# Minimum HSB IP version (0x2609 = HSB 3.0.0, matching ti_ultrasound_126d6dc1b0a6.rpd).
+# Check hsb_ip_version rather than datecode, which encodes day-of-year (DDDHHMM) and wraps yearly.
+MIN_HSB_IP_VERSION = 0x2609
+
+
+def check_version(control):
+    """Return FPGA identity and reject images older than MIN_HSB_IP_VERSION."""
+    identity = dict(hsb_ip_version=int(control.get_hsb_ip_version()),
+                    datecode=int(control.get_fpga_date()))
+    if identity["hsb_ip_version"] < MIN_HSB_IP_VERSION:
+        raise RuntimeError(
+            f"FPGA HSB IP version {identity['hsb_ip_version']:#x} is older than required "
+            f"{MIN_HSB_IP_VERSION:#x} (datecode {identity['datecode']}); "
+            "reprogram the FPGA per docs/setup.md#5-program-the-fpga"
+        )
+    return identity
+
 GROUPS = (
     ("afe1", AFE1_GRP, 0x7FFF),
     ("afe2", AFE2_GRP, 0x07FF),
